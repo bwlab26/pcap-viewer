@@ -11,7 +11,7 @@ __pycache__/
 *.pvidx.body
 *.pvidx.body-journal
 *_export/
-# 러스트 색인기: 빌드 결과물은 올리지 않는다(python native/build.py로 만든다)
+# 러스트 색인기: 빌드 중간 결과물은 올리지 않는다. 64비트 Windows용 pvindex.exe만 받아서 바로 쓰도록 올린다
+# (소스를 고치면 python native/build.py로 다시 만들어 같이 커밋한다)
 native/pvindex/target/
-/pvindex.exe
 /pvindex
