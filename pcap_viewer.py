@@ -108,6 +108,8 @@ HTTP_COLS = {"cip": "f.cip", "cport": "f.cport", "sip": "f.sip", "sport": "f.spo
 ALERT_SORT = {"sev": "a.sev", "n": "a.n", "rule": "a.rule", "ts": "h.ts", "cip": "f.cip", "sip": "f.sip", "sport": "f.sport",
               "method": "h.method", "host": "h.host", "uri": "h.uri", "status": "h.status", "resp_len": "h.resp_len"}
 VALUES_MAX = 500         # 열 필터에 보여줄 값 종류 수
+STATS_MAX = 1000         # 값 통계 창에 보여줄 값 종류 수
+URI_PATH = "CASE WHEN instr(h.uri, '?') THEN substr(h.uri, 1, instr(h.uri, '?') - 1) ELSE h.uri END"  # 주소에서 ? 앞까지
 # 파일 탭에서 '웹페이지·API·글자 응답 제외'를 켰을 때 빼는 형식(text/plain·빈 형식도 뺀다, 파일 이름이 있으면 남김)
 WEB_TYPES = ("json", "html", "javascript", "css", "xml")
 # 색인 파일이 없어졌거나 깨졌을 때 SQLite가 하는 말(검색식 탓이 아니다)
@@ -1436,6 +1438,42 @@ class Viewer:
             con.close()
         return {"values": [[r["v"], r["n"]] for r in rows[:VALUES_MAX]], "more": len(rows) > VALUES_MAX}
 
+    def stats(self, q):
+        """값 통계 창용: 지금 목록(이 열의 필터까지 적용한 것)에서 한 열의 값마다 건수·출발지 IP 수·처음·마지막과, 전체 요약."""
+        col, tab = q["col"], q.get("tab")
+        need = {"pending": 0, "need_head": False}
+        if tab == "flows":
+            cond, params, results, _ = self.where(q)
+            base, expr, ts = "FROM flows f", FLOW_COLS[col], "f.first"
+        else:
+            cols, explode = self.key_columns(q)
+            plain = col in HTTP_COLS
+            # 배열을 행으로 푼 목록이면 목록과 같은 줄 수로 세도록 열을 그대로 두고, 아니면 이 열에 필요한 것만 붙인다
+            q = dict(q, cols=(cols if explode else []) + ([] if plain else [col]))
+            p = self.http_parts(q, files=tab == "files")
+            base, params, results, ts = p["base"], p["params"], p["results"], "h.ts"
+            cond = " WHERE " + p["sql"] if p["sql"] else ""
+            expr = HTTP_COLS[col] if plain else pq.body_expr(col, explode)
+            if col == "uri" and q.get("path") in ("1", True, 1):
+                expr = URI_PATH
+            need = {"pending": self.pending(q, tab == "files") if p["need_body"] else 0,
+                    "need_head": p["need_head"] and not self.head_done}
+        find, having, look = str(q.get("find") or ""), "", []
+        if find:  # 값이 STATS_MAX보다 많을 때의 찾기. 주소에는 한글이 %EA…로 적혀 있으므로 그 꼴로도 찾는다
+            having = " HAVING instr(lower(CAST(v AS TEXT)), lower(?)) OR instr(lower(CAST(v AS TEXT)), lower(?))"
+            look = [find, quote(find)]
+        number = "CASE WHEN typeof(v) IN ('integer', 'real') THEN v END"
+        con = self.connect(results)
+        try:
+            rows = con.execute(f"SELECT {expr} AS v, COUNT(*) AS n, COUNT(DISTINCT f.cip) AS ips, MIN({ts}) AS a, MAX({ts}) AS z "
+                               f"{base}{cond} GROUP BY v{having} ORDER BY n DESC, v LIMIT {STATS_MAX + 1}", params + look).fetchall()
+            s = con.execute(f"SELECT COUNT(*) AS total, COUNT(NULLIF(v, '')) AS filled, COUNT(DISTINCT NULLIF(v, '')) AS kinds, "
+                            f"COUNT({number}) AS numbers, MIN({number}) AS low, MAX({number}) AS high, AVG({number}) AS mean, "
+                            f"TOTAL({number}) AS sum FROM (SELECT {expr} AS v {base}{cond})", params).fetchone()
+        finally:
+            con.close()
+        return dict(need, summary=dict(s), rows=[list(r) for r in rows[:STATS_MAX]], more=len(rows) > STATS_MAX)
+
     def keys(self, q):
         """현재 조건에 맞는 요청들의 본문에 어떤 키가 있는지(앞쪽 일부를 살펴서) 알려준다."""
         p = self.http_parts(q)
@@ -2296,6 +2334,7 @@ NOT_READY = {"indexing": "아직 색인을 만드는 중입니다.", "error": "�
 # 목록을 돌려주는 주소 -> (뷰어, 조건) 함수
 LISTS = {"/api/flows": Viewer.flow_rows, "/api/hosts": Viewer.host_rows, "/api/http": Viewer.http_rows,
          "/api/files": lambda v, q: v.http_rows(q, files=True), "/api/values": Viewer.values, "/api/keys": Viewer.keys,
+         "/api/stats": Viewer.stats,
          "/api/alerts": Viewer.alert_rows}
 
 
@@ -2421,6 +2460,8 @@ class Handler(BaseHTTPRequestHandler):
             if status["state"] == "ready":
                 status["summary"] = v.summary()
             return self.send_json(status)
+        if url.path == "/api/recent":  # 화면 위 파일 이름을 누르면 나오는 최근 파일
+            return self.send_json({"recent": recent_files()})
         if v is None:
             return self.send_json({"error": "pcap 파일을 먼저 여세요."}, 409)
         if v.status["state"] != "ready":

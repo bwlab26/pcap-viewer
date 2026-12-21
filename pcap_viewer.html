@@ -149,6 +149,38 @@ th.flash { animation: colflash 2s ease-out; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; background: var(--text); color: var(--bg);
   padding: 8px 16px; border-radius: 8px; font-size: 13px; max-width: 90vw; }
 #toast[hidden] { display: none; }
+#toast button { margin-left: 12px; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 700;
+  text-decoration: underline; cursor: pointer; }
+#title.pickable { cursor: pointer; }
+#title.pickable::after { content: " ▾"; color: var(--muted); font-weight: 400; }
+#title.pickable:hover { color: var(--accent); }
+#split { flex: none; width: 7px; margin: 0 -3px; z-index: 4; cursor: col-resize; }
+#split:hover, #split.on { background: var(--accent); opacity: .45; }
+#detail .top .keys { color: var(--muted); font-size: 12px; white-space: nowrap; }
+#detail .tx { scroll-margin-top: 58px; }
+.side .plain { margin-top: 4px; font-size: 12.5px; color: var(--muted); word-break: break-all; }
+.side .plain b { color: var(--text); font-weight: 500; }
+#statDlg { width: min(1000px, 94vw); height: 84vh; }
+#statDlg[open] { display: flex; flex-direction: column; }
+#statDlg .shead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 10px 14px;
+  border-bottom: 1px solid var(--line); font-size: 13px; }
+#statDlg h2 { padding: 0; border: 0; font-size: 14px; }
+#statDlg #stCol { max-width: 300px; }
+#statDlg #stFind { width: 170px; margin-left: auto; }
+#statDlg .close { font-weight: 600; }
+#stSum { display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 9px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+#stSum b { color: var(--text); }
+#stNote { padding: 6px 14px; font-size: 13px; border-bottom: 1px solid var(--line); background: var(--accent-soft); }
+#stNote[hidden] { display: none; }
+#stNote button { margin-left: 8px; }
+#stBody { flex: 1; overflow: auto; }
+#stBody th { cursor: pointer; position: sticky; top: 0; background: var(--panel); z-index: 1; }
+#stBody td.v { max-width: 420px; overflow: hidden; text-overflow: ellipsis; font-family: Consolas, "D2Coding", monospace; }
+#stBody td.num, #stBody th.num { text-align: right; }
+#stBody td.share { width: 190px; }
+#stBody .bar { display: flex; align-items: center; gap: 8px; }
+#stBody .bar i { display: block; height: 9px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--accent); }
+#stBody .bar span { color: var(--muted); font-size: 12px; }
 #dropbox { position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--bg) 78%, transparent); pointer-events: none; }
 #dropbox[hidden] { display: none; }
@@ -199,11 +231,12 @@ tbody tr.sel { background: var(--accent-soft); }
 .tag { font-family: inherit; }
 #more { padding: 10px; text-align: center; color: var(--muted); }
 
-#detail { width: 48%; min-width: 380px; overflow: auto; background: var(--panel); border-left: 1px solid var(--line);
+#detail { flex: none; box-sizing: border-box; width: var(--detail, 48%); max-width: calc(100% - 260px); min-width: 380px; overflow: auto; background: var(--panel); border-left: 1px solid var(--line);
   border-top: 1px solid var(--line); padding: 0 16px 12px; }
 #detail[hidden] { display: none; }
 @media (max-width: 1000px) {  /* 좁은 창에서는 상세가 화면 전체를 덮는다 */
-  #detail { position: fixed; inset: 0; width: 100%; min-width: 0; z-index: 5; border: 0; }
+  #split { display: none; }
+  #detail { position: fixed; inset: 0; width: 100%; max-width: none; min-width: 0; z-index: 5; border: 0; }
 }
 #detail .top { display: flex; gap: 6px 8px; align-items: center; position: sticky; top: 0; z-index: 3;
   background: var(--panel); padding: 8px 0; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
@@ -455,6 +488,7 @@ tbody tr:hover td.keycol { background: var(--hover); }
       <table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
       <div id="more"></div>
     </div>
+    <div id="split" hidden title="끌어서 상세 화면 너비 조정 (두 번 누르면 처음 너비로)"></div>
     <aside id="detail" hidden></aside>
   </main>
 </div>
@@ -482,6 +516,19 @@ tbody tr:hover td.keycol { background: var(--hover); }
   </div>
   <div id="sNote" hidden></div>
   <div id="sBody"></div>
+</dialog>
+<dialog id="statDlg">
+  <div class="shead">
+    <h2>값 통계</h2>
+    <select id="stCol" title="통계를 볼 열"></select>
+    <label id="stPathBox" title="/search?q=1과 /search?q=2를 같은 주소로 셉니다"><input type="checkbox" id="stPath" checked> ? 뒤는 빼고 묶기</label>
+    <input id="stFind" type="search" placeholder="값에서 찾기">
+    <button type="button" id="stSave">CSV로 저장</button>
+    <button type="button" id="stClose" class="close">닫기 ✕</button>
+  </div>
+  <div id="stSum"></div>
+  <div id="stNote" hidden></div>
+  <div id="stBody"><table><thead><tr id="stHead"></tr></thead><tbody id="stRows"></tbody></table></div>
 </dialog>
 <dialog id="tableDlg">
   <div class="shead">
@@ -695,13 +742,15 @@ function moveColumn(id, beforeId) {
   saveLayout();
   redraw();
 }
-function hideColumn(id, hide) {
+function hideColumn(id, hide, quiet) {
   const hidden = lay().hidden.filter(x => x !== id);
   if (hide) hidden.push(id);
   if (hide && columns().length <= 1) return;
+  const undo = hide && !quiet && undoPoint();
   lay().hidden = hidden;
   saveLayout();
   redraw();
+  if (undo) toast(`숨겼습니다: ${(allColumns().find(c => colId(c) === id) || [, id])[1]} ('${$("colBtn").textContent.replace(" ▾", "")}'에서 다시 켤 수 있습니다)`, undo);
 }
 // 너비를 내용에 맞춘다(불러온 줄 기준). 글자 폭을 직접 재서, 표가 창 너비에 맞춰 늘어난 것과 상관없이 맞춘다
 const textWidth = (() => {
@@ -737,7 +786,7 @@ function drawColMenu() {
   for (const c of allColumns()) {
     const id = colId(c);
     const box = el("input", { type: "checkbox", checked: !hidden.includes(id) });
-    box.onchange = () => { hideColumn(id, !box.checked); drawColMenu(); };
+    box.onchange = () => { hideColumn(id, !box.checked, true); drawColMenu(); };
     const row = el("label", { draggable: true, className: c[4] ? "key" : "" }, box, el("span", { className: "nm", textContent: colLabel(c), title: colLabel(c) }));
     if (c[4]) {
       const x = el("span", { className: "x", textContent: "×", title: "이 열 빼기" });
@@ -756,7 +805,7 @@ function drawColMenu() {
   }
   items.push(el("div", { className: "foot" },
     btn("너비 모두 자동 맞춤", () => fitColumns(columns().map(colId))),
-    btn("처음 상태로", () => { delete layout[state.tab]; saveLayout(); redraw(); drawColMenu(); })));
+    btn("처음 상태로", () => { const undo = undoPoint(); delete layout[state.tab]; saveLayout(); redraw(); drawColMenu(); toast("열의 순서·너비·숨김을 처음 상태로 되돌렸습니다", undo, "취소"); })));
   items[items.length - 1].lastChild.title = "순서·너비·숨김을 처음 상태로 되돌립니다";
   $("colMenu").replaceChildren(...items);
 }
@@ -849,7 +898,7 @@ async function openFilter(col, th) {
   pop.replaceChildren(
     el("h4", { textContent: colLabel(col) }),
     el("div", { className: "line" }, btn("▲ 오름차순", sortBy("asc")), btn("▼ 내림차순", sortBy("desc")),
-      btn("열 숨기기", () => { pop.hidden = true; hideColumn(id, true); })),
+      btn("값 통계…", () => { pop.hidden = true; openStats(id); }), btn("열 숨기기", () => { pop.hidden = true; hideColumn(id, true); })),
     el("div", { className: "line" }, ...(NUMERIC.has(id) ? [min, "~", max] : [contains])),
     el("div", { className: "line" }, find, btn("모두 선택", () => setShown(true)), btn("모두 해제", () => setShown(false))),
     vals, info, restNote,
@@ -944,11 +993,27 @@ $("fQuery").onkeyup = e => { if (["ArrowLeft", "ArrowRight", "Home", "End"].incl
 $("fQuery").onblur = () => $("qsug").hidden = true;
 $("fQuery").addEventListener("keydown", e => { if (e.key === "Escape" || e.key === "Enter") $("qsug").hidden = true; });
 
-function toast(text) {
-  $("toast").textContent = text;
+function toast(text, undo, label = "되돌리기") {
+  $("toast").replaceChildren(text);
+  if (undo) {
+    const b = el("button", { type: "button", textContent: label });
+    b.onclick = () => { $("toast").hidden = true; undo(); };
+    $("toast").append(b);
+  }
   $("toast").hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => $("toast").hidden = true, 2600);
+  toast.timer = setTimeout(() => $("toast").hidden = true, undo ? 7000 : 2600);
+}
+// 열을 빼거나 숨기기 전의 상태를 담아 두고, 부르면 그때로 돌아가는 함수를 돌려준다
+function undoPoint() {
+  const tab = state.tab, old = JSON.stringify({ cols: state.cols, explode: state.explode, filters: state.filters, sort: state.sort, lay: lay() });
+  return () => {
+    const s = JSON.parse(old);
+    state.cols = s.cols; state.explode = s.explode; state.filters = s.filters; state.sort = s.sort;
+    layout[tab] = s.lay;
+    saveLayout();
+    reload(true);
+  };
 }
 const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 // 목록 요청. 조건이 길면(값 수백 개를 고른 열 필터, IP 수천 개를 붙여 넣은 검색식) 주소에 다 담지 못하므로 본문에 실어 보낸다
@@ -997,7 +1062,11 @@ async function poll() {
   $("progress").hidden = true;
   $("app").hidden = false;
   $("app").style.display = "flex";
-  setTab(restoreView(s.path) || (m.http ? "http" : "flows"));
+  $("title").classList.add("pickable");
+  $("title").title = s.path + "\n누르면 최근에 연 파일";
+  const tab = restoreView(s.path);
+  if (!tab && m.http) carryCols();
+  setTab(tab || (m.http ? "http" : "flows"));
 }
 
 // ---------------------------------------------------------------- 목록
@@ -1045,33 +1114,30 @@ function query(limit = 200) {
   }
   return p;
 }
-function drawChips() {
-  const chips = state.cols.map(name => {
-    const x = el("button", { type: "button", textContent: "×", title: "이 열 빼기" });
-    x.onclick = e => { e.stopPropagation(); removeCol(name); };
-    const chip = el("span", { className: "chip", title: "누르면 검색식에 이 키를 넣습니다" }, name, x);
-    chip.onclick = () => insertKey(name);
-    return chip;
-  });
-  if (state.explode) chips.push(el("span", { className: "muted", textContent: `배열 ${state.explode.replace(":", ".") } 을 행으로 풂` }));
+function drawChips() {  // 추가한 열은 열 제목에 다 있으므로 따로 늘어놓지 않는다. 줄 수가 달라 보이는 까닭(배열 풀기)만 적는다
+  const chips = state.explode ? [el("span", { className: "muted", textContent: `배열 ${state.explode.replace(":", ".")}을 행으로 풂` })] : [];
   $("chips").replaceChildren(...chips);
+  $("detail").querySelectorAll(".jk").forEach(n => n.classList.toggle("on", state.cols.includes(n.title)));
 }
 function removeCol(name) {
   const i = state.cols.indexOf(name);
   if (i < 0) return;
+  const undo = undoPoint();
   state.cols.splice(i, 1);
   delete state.filters.http[name];
   if (state.sort.http[0] === name || /^c\d+$/.test(state.sort.http[0])) state.sort.http = ["ts", "asc"];
   if (state.tab === "http") reload(true); else drawChips();
+  toast(`열에서 뺐습니다: ${name}`, undo);
 }
+const COLS_MAX = 60;  // 서버가 한 번에 붙여 주는 열 수
 // 상세 화면에서 본문 키·헤더 이름·주소의 ?이름 을 눌러 열로 붙이거나 뺀다. 목록은 보던 자리 그대로 둔다
 function toggleCol(name, explode) {
   name = colName(name);
   if (state.cols.includes(name)) {
     removeCol(name);
-    toast(`열에서 뺐습니다: ${name}`);
     return false;
   }
+  if (state.cols.length >= COLS_MAX) { toast(`열은 ${COLS_MAX}개까지 추가할 수 있습니다. 안 쓰는 열을 먼저 빼세요.`); return false; }
   state.cols.push(name);
   if (explode) state.explode = explode;
   lay("http").hidden = lay("http").hidden.filter(x => x !== name);
@@ -1081,15 +1147,54 @@ function toggleCol(name, explode) {
   toast(`열로 추가했습니다: ${name}` + (explode ? " (배열은 원소마다 한 행)" : "") + (state.tab === "http" ? "" : " — 'HTTP 요청' 탭에서 보입니다"));
   return true;
 }
+// 검색식을 맨 바깥의 && 로 나눈다. or: 맨 바깥에 || 가 있다(그대로 && 를 붙이면 뒤쪽에만 걸린다). 따옴표·괄호 안은 보지 않는다
+function splitQuery(q) {
+  const terms = [];
+  let depth = 0, quote = "", start = 0, or = false;
+  for (let i = 0; i < q.length; i++) {
+    const c = q[i];
+    if (quote) { if (c === "\\") i++; else if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "{") depth++;
+    else if (c === ")" || c === "}") depth--;
+    else if (!depth) {
+      const m = /^(&&|\|\||and\b|or\b)/i.exec(q.slice(i, i + 4));
+      if (!m || (/^[ao]/i.test(m[1]) && /[\w.\-]/.test(q[i - 1] || ""))) continue;
+      if (/^(\|\||or)/i.test(m[1])) or = true;
+      else { terms.push(q.slice(start, i).trim()); start = i + m[1].length; }
+      i += m[1].length - 1;
+    }
+  }
+  terms.push(q.slice(start).trim());
+  return { terms: terms.filter(Boolean), or };
+}
+// 조건을 하나 더 건다. 이미 있으면 null, 같은 항목에 다른 값이 == 로 걸려 있으면 그 자리를 바꾼다(둘 다 걸면 늘 0건이다)
+function joinCond(old, cond) {
+  if (!old) return cond;
+  const { terms, or } = splitQuery(old);
+  if (or) return `(${old}) && ${cond}`;
+  if (terms.includes(cond)) return null;
+  const m = /^(\S+) == /.exec(cond);
+  const at = m && m[1] !== "ip.addr" ? terms.findIndex(t => t.startsWith(m[0])) : -1;
+  if (at < 0) return old + " && " + cond;
+  terms[at] = cond;
+  return terms.join(" && ");
+}
+function putCond(cond) {  // 검색식 칸에 넣는다. 이미 있으면 알리고 false
+  const box = $("fQuery"), next = joinCond(box.value.trim(), cond);
+  if (next == null) { toast(`이미 걸려 있는 조건입니다: ${cond}`); return false; }
+  box.value = next;
+  return true;
+}
 function addCond(name, value, op = "==") {
-  const box = $("fQuery"), old = box.value.trim();
+  const old = $("fQuery").value;
   const bare = typeof value !== "string" || (name.startsWith("ip.") && op !== "contains");
   const text = bare ? String(value) : '"' + value.replace(/"/g, '\\"') + '"';
   const cond = `${name} ${op} ${text}`;
-  box.value = (old ? old + " && " : "") + cond;
+  if (!putCond(cond)) return;
   const here = !(/^(req|resp)\./.test(name)) || state.tab === "http";  // 본문 키 조건은 HTTP 요청 탭에서 적용된다
   if (here) reload();
-  toast(`검색식에 넣었습니다: ${cond}` + (here ? "" : " — 'HTTP 요청' 탭에서 적용됩니다"));
+  toast(`검색식에 넣었습니다: ${cond}` + (here ? "" : " — 'HTTP 요청' 탭에서 적용됩니다"), () => { $("fQuery").value = old; if (here) reload(); });
 }
 // 열 -> 검색식 항목 이름. 이름을 외우지 않아도 칸이나 열 제목에서 바로 넣을 수 있게 한다
 const FIELD_OF = { cip: "ip.src", cport: "srcport", sip: "ip.dst", sport: "dstport", app: "proto", pkts: "pkts", bytes: "bytes", info: "host",
@@ -1113,6 +1218,7 @@ function headMenu(e, col, th) {
   add("오름차순 정렬", () => { state.sort[tab] = [col[0], "asc"]; reload(); });
   add("내림차순 정렬", () => { state.sort[tab] = [col[0], "desc"]; reload(); });
   if (canFilter(col)) add("필터…", () => openFilter(col, th));
+  if (canStat(col)) add("값 통계…", () => openStats(id));
   sep();
   const ids = columns().map(colId);
   if (ids[0] !== id) add("맨 앞으로 이동", () => moveColumn(id, allColumns().map(colId).find(x => x !== id)));
@@ -1138,7 +1244,7 @@ function cellMenu(e, col, r) {
   const add = (text, fn) => { const d = el("div", { textContent: text, title: text }); d.onclick = () => { menu.hidden = true; fn(); }; items.push(d); };
   const shown = v => typeof v === "string" && !field.startsWith("ip.") ? `"${v.length > 40 ? v.slice(0, 40) + "…" : v}"` : v;
   if (value == null || value === "") {
-    if (col[4]) add(`이 값이 없는 것만: !${field}`, () => { const b = $("fQuery"), o = b.value.trim(); b.value = (o ? o + " && " : "") + "!" + field; reload(); });
+    if (col[4]) add(`이 값이 없는 것만: !${field}`, () => { if (putCond("!" + field)) reload(); });
   } else {
     add(`이 값만 보기:  ${field} == ${shown(value)}`, () => addCond(field, value, "=="));
     add(`이 값 빼고 보기:  ${field} != ${shown(value)}`, () => addCond(field, value, "!="));
@@ -1147,12 +1253,12 @@ function cellMenu(e, col, r) {
       add(`이 값 이하:  ${field} <= ${value}`, () => addCond(field, value, "<="));
     }
     if (typeof value === "string" && !field.startsWith("ip.")) add(`이 글자를 포함:  ${field} contains ${shown(value)}  (넣은 뒤 고쳐 쓰기)`, () => {
-      const b = $("fQuery"), o = b.value.trim();
-      b.value = (o ? o + " && " : "") + `${field} contains "${value.replace(/"/g, '\\"')}"`;
-      b.focus();
+      putCond(`${field} contains "${value.replace(/"/g, '\\"')}"`);
+      $("fQuery").focus();
     });
     add("값 복사", () => navigator.clipboard.writeText(String(value)).then(() => toast("복사했습니다"), () => toast("복사하지 못했습니다")));
   }
+  if (canStat(col)) add("이 열의 값 통계…", () => openStats(colId(col)));
   add(`항목 이름만 검색식에 넣기:  ${field}`, () => insertField(field + " == "));
   if (state.tab === "http" || state.tab === "files" || (state.tab === "flows" && r.http))
     add("이 연결의 HTTP 스트림 따라가기", () => state.tab === "flows" ? openStream(r.id, null) : openStream(r.flow, r.id));
@@ -1171,14 +1277,17 @@ function insertField(text) {
   box.setSelectionRange((before + text).length, (before + text).length);
   $("qsug").hidden = true;
 }
-function insertKey(name) {
-  const box = $("fQuery"), old = box.value.trim();
-  box.value = (old ? old + " && " : "") + name + " == ";
-  box.focus();
-}
 // 보던 조건(탭, 검색식, 기간, 열 필터, 정렬, 본문 키 열). 새로 고침해도 그대로 돌아오게 이 브라우저 탭에 기억해 둔다
+const savedCols = () => { try { return JSON.parse(localStorage.getItem("pcapviewer.cols") || "[]"); } catch (e) { return []; } };
+function carryCols() {  // 처음 보는 pcap: 지난번 pcap에서 쓰던 열을 붙여 준다(배열을 행으로 푸는 것은 파일마다 달라 이어 쓰지 않는다)
+  const cols = savedCols();
+  if (!Array.isArray(cols)) return;
+  state.cols = [...new Set(cols.filter(c => typeof c === "string" && ADDABLE.test(c)).map(colName))].slice(0, COLS_MAX);
+  if (state.cols.length) toast(`지난번에 추가한 열 ${state.cols.length}개를 이어서 씁니다`, () => { state.cols = []; reload(true); }, "모두 빼기");
+}
 function saveView() {
   try {
+    if (!state.explode && state.tab === "http") localStorage.setItem("pcapviewer.cols", JSON.stringify(state.cols));
     sessionStorage.setItem("pcapviewer.view", JSON.stringify({ path: openState.path, tab: state.tab, sort: state.sort,
       cols: state.cols, explode: state.explode, filters: state.filters, query: $("fQuery").value, kw: $("fKw").value,
       kwside: $("fKwSide").value, from: $("fFrom").value, to: $("fTo").value, web: $("fWeb").checked, side: $("fSide").value }));
@@ -1282,7 +1391,7 @@ function rowNodes(rows, start) {  // 줄들을 지금 열 배치대로 그린다
     for (const col of cols) {
       const [key, , get, cls] = col;
       const text = String(get(r) ?? "");
-      const td = el("td", { textContent: text, title: text.length > 40 ? text : "", className: cls || "" });
+      const td = el("td", { textContent: text, title: (key === "uri" && plainUrl(text)) || (text.length > 40 ? text : ""), className: cls || "" });
       td.oncontextmenu = e => cellMenu(e, col, r);
       if (key === "status" && r.status) td.classList.add("s" + String(r.status)[0]);
       if ((key === "sev" || key === "alert") && r[key]) td.replaceChildren(sevBadge(r[key]));
@@ -1434,12 +1543,51 @@ $("examples").addEventListener("click", e => {
 $("toolbar").addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT") reload(); });
 
 // ---------------------------------------------------------------- 상세 보기
+const setDetailWidth = px => px ? $("app").style.setProperty("--detail", px + "px") : $("app").style.removeProperty("--detail");
+try { setDetailWidth(Number(localStorage.getItem("pcapviewer.detail")) || 0); } catch (e) { /* 처음 너비로 */ }
+$("split").onmousedown = e => {
+  e.preventDefault();
+  const x = e.clientX, w = $("detail").getBoundingClientRect().width;
+  let now = 0;
+  $("split").classList.add("on");
+  const move = ev => { now = Math.round(Math.max(380, Math.min(innerWidth - 260, w + x - ev.clientX))); setDetailWidth(now); };
+  const up = () => {
+    $("split").classList.remove("on");
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up);
+    try { if (now) localStorage.setItem("pcapviewer.detail", now); } catch (err) { /* 기억하지 못해도 동작 */ }
+  };
+  addEventListener("mousemove", move);
+  addEventListener("mouseup", up);
+};
+$("split").ondblclick = () => { setDetailWidth(0); try { localStorage.removeItem("pcapviewer.detail"); } catch (e) { /* 그대로 */ } };
+// 상세를 열어 둔 채 ↑↓ 로 윗줄·아랫줄을 이어서 본다
+document.addEventListener("keydown", e => {
+  if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+  if ($("detail").hidden || document.querySelector("dialog[open]") || !["http", "flows", "files"].includes(state.tab)) return;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName || "")) return;
+  const cur = $("rows").querySelector("tr.sel"), tr = cur && (e.key === "ArrowDown" ? cur.nextElementSibling : cur.previousElementSibling);
+  if (!cur) return;
+  e.preventDefault();
+  const r = tr && state.rows[tr.rowIndex - 1];
+  if (!r) return;
+  tr.scrollIntoView({ block: "nearest" });
+  const head = $("head").getBoundingClientRect().bottom - tr.getBoundingClientRect().top;  // 고정된 제목 줄에 가리지 않게
+  if (head > 0) $("list").scrollTop -= head;
+  cur.classList.remove("sel");
+  tr.classList.add("sel");
+  state.selected = tr.dataset.key;
+  clearTimeout(openDetail.timer);  // 누르고 있는 동안에는 줄만 옮기고, 멈추면 연다
+  openDetail.timer = setTimeout(() => {
+    if (state.selected === tr.dataset.key) openDetail(state.tab === "flows" ? r.id : r.flow, state.tab === "flows" ? null : r.id, tr, true);
+  }, 90);
+});
 function closeDetail() {
-  $("detail").hidden = true;
+  clearTimeout(openDetail.timer);
+  $("detail").hidden = $("split").hidden = true;
   state.selected = null;
   document.querySelectorAll("tr.sel").forEach(n => n.classList.remove("sel"));
 }
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("exportDlg").open && !$("keysDlg").open && !$("streamDlg").open && !$("tableDlg").open) closeDetail(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("exportDlg").open && !$("keysDlg").open && !$("streamDlg").open && !$("tableDlg").open && !$("statDlg").open) closeDetail(); });
 
 function prettyBody(view) {
   if (view.text == null) return view.hex ? "(바이너리, 앞부분 16진수)\n" + view.hex : "";
@@ -1482,6 +1630,7 @@ function jsonTree(root, side, onTable) {
       keys.forEach((k, i) => {
         const child = `${name}.${k}`;
         const key = el("span", { className: "jk" + (state.cols.includes(child) ? " on" : ""), textContent: JSON.stringify(k), title: child });
+        key.dataset.explode = ctx.explode;
         key.onclick = () => {
           if (!quiet()) return;
           const on = toggleCol(child, ctx.explode);
@@ -1502,6 +1651,32 @@ function jsonTree(root, side, onTable) {
   return pre;
 }
 // 첫 줄과 헤더를 누를 수 있게 그린다. 헤더 이름·주소의 ?이름 = 목록의 열로 추가, 값 = 검색 조건으로 추가
+// %EA%B0%80 처럼 적힌 주소를 사람이 읽는 글자로. UTF-8이 아니면 EUC-KR로 본다. 바뀐 것이 없으면 ""
+function plainUrl(uri) {
+  if (!/%[0-9a-f]{2}/i.test(uri)) return "";
+  let text;
+  try { text = decodeURIComponent(uri.replace(/%(?![0-9a-f]{2})/gi, "%25")); } catch (e) {
+    try {
+      const bytes = [];
+      uri.replace(/%([0-9a-f]{2})|([\s\S])/gi, (all, hex, ch) => { if (hex) bytes.push(parseInt(hex, 16)); else bytes.push(...new TextEncoder().encode(ch)); return ""; });
+      text = new TextDecoder("euc-kr", { fatal: true }).decode(new Uint8Array(bytes));
+    } catch (e2) { return ""; }
+  }
+  return text === uri ? "" : text.replace(/[\x00-\x1f\x7f]/g, "·");
+}
+// 상세 화면의 이름(헤더·주소의 값·본문 키) 오른쪽 클릭: 열로 만들지 않고도 통계를 보거나 복사한다
+$("detail").addEventListener("contextmenu", e => {
+  const k = e.target.closest(".jk");
+  if (!k || !ADDABLE.test(k.title)) return;
+  e.preventDefault();
+  const name = colName(k.title), explode = k.dataset.explode || "", items = [el("div", { className: "head", textContent: name })];
+  const add = (text, fn) => { const d = el("div", { textContent: text }); d.onclick = () => { $("cmenu").hidden = true; fn(); }; items.push(d); };
+  add(state.cols.includes(name) ? "열에서 빼기" : "열로 추가", () => k.click());
+  add(explode ? "값 통계… (목록의 한 건씩)" : "값 통계…", () => openStats(name, explode));
+  if (!explode || explode === state.explode) add("이 항목이 있는 요청만 보기", () => { if (putCond(name)) { if (state.tab === "http") reload(); else setTab("http"); } });
+  add("이름 복사", () => navigator.clipboard.writeText(name).then(() => toast("복사했습니다"), () => toast("복사하지 못했습니다")));
+  showMenu(e, items);
+});
 function headPre(kind, startLine, headers) {
   const pre = el("pre");
   const quiet = () => !String(getSelection());  // 글자를 긁어 복사하는 중에는 반응하지 않는다
@@ -1550,6 +1725,8 @@ function sideBox(kind, title, startLine, headers, view, link, big) {
   const label = el("div", { className: "label" }, title, el("span", { className: "muted", textContent: view.size ? "본문 " + fmtBytes(view.size) : big ? "본문 생략" : "본문 없음" }));
   if (view.size) label.append(el("a", { href: link, textContent: "본문 저장" }));
   const box = el("div", { className: "side " + kind }, label, headPre(kind, startLine, headers));
+  const plain = kind === "req" ? plainUrl(startLine.split(" ").slice(1, -1).join(" ")) : "";
+  if (plain) box.append(el("div", { className: "plain" }, "읽을 수 있게 푼 주소  ", el("b", { textContent: plain })));
   if (!view.size) return box;
   let json;
   if (view.text != null && !view.truncated && view.text.length < 300000 && /^\s*[{\[]/.test(view.text)) {
@@ -1576,6 +1753,141 @@ function sideBox(kind, title, startLine, headers, view, link, big) {
     box.append(el("pre", { className: "body", textContent: prettyBody(view) }));
   }
   return box;
+}
+// ---------------------------------------------------------------- 값 통계
+const st = { tab: "", data: null, sort: ["n", -1], token: 0 };
+const canStat = col => canFilter(col) && ["http", "flows", "files"].includes(state.tab);
+const STAT_COLS = [["v", "값"], ["n", "건수", "num"], ["share", "비율"], ["ips", "출발지 IP 수", "num"], ["a", "처음"], ["z", "마지막"]];
+const statText = (id, v) => v == null || v === "" ? "(값 없음)" : tblText(v);
+function openStats(id, explode) {  // explode: 목록(배열) 안의 키면 그 배열("resp:경로"). 원소마다 한 건으로 센다
+  st.explode = explode ? { id, by: explode } : null;
+  st.tab = state.tab === "alerts" || state.tab === "hosts" ? "http" : state.tab;
+  const names = COLUMNS[st.tab].filter(c => !["ts", "first", "alert"].includes(c[0])).map(c => [c[0], colLabel(c)]);
+  if (st.tab === "http") names.push(...state.cols.map(c => [c, c]));
+  if (!names.some(([x]) => x === id)) {  // 열로 추가하지 않은 이름
+    if (st.tab !== "http" && ADDABLE.test(id)) { st.tab = "http"; names.splice(0, names.length, ...COLUMNS.http.filter(c => !["ts", "alert"].includes(c[0])).map(c => [c[0], colLabel(c)]), ...state.cols.map(c => [c, c])); }
+    if (!names.some(([x]) => x === id)) names.push([id, id]);
+  }
+  $("stCol").replaceChildren(...names.map(([value, textContent]) => el("option", { value, textContent })));
+  $("stCol").value = id;
+  $("stFind").value = "";
+  st.sort = ["n", -1];
+  if (!$("statDlg").open) $("statDlg").showModal();
+  loadStats();
+}
+async function loadStats(finding) {  // finding: 값이 너무 많아 다 싣지 못한 열에서 찾는 중(서버가 전체에서 찾는다)
+  const id = $("stCol").value, token = ++st.token;
+  $("stPathBox").hidden = id !== "uri";
+  $("stNote").hidden = true;
+  if (finding !== true) {
+    $("stSum").replaceChildren("세는 중…");
+    $("stRows").replaceChildren();
+    st.data = null;
+  }
+  const p = new URLSearchParams({ tab: st.tab, col: id });
+  if (id === "uri" && $("stPath").checked) p.set("path", "1");
+  for (const [key, value] of Object.entries(filterOpts(st.tab))) {
+    if (Array.isArray(value)) { if (value.length) p.set(key, JSON.stringify(value)); } else if (value) p.set(key, value);
+  }
+  if (finding === true && $("stFind").value.trim()) p.set("find", $("stFind").value.trim());
+  if (st.explode && st.explode.id === id) p.set("explode", st.explode.by);
+  let d;
+  try { d = await apiList("/api/stats", p); } catch (e) { if (token === st.token) $("stSum").replaceChildren(el("span", { className: "s4", textContent: e.message })); return; }
+  if (token !== st.token) return;
+  st.data = d;
+  if (finding !== true) st.more = d.more;
+  const s = d.summary, parts = [["전체", num(s.total) + "건"], ["값", num(s.kinds) + "종류"]];
+  if (s.total > s.filled) parts.push(["값 없음", num(s.total - s.filled) + "건"]);
+  if (s.numbers && s.numbers === s.filled && !["cport", "sport", "status"].includes(id)) {  // 모두 숫자면 크기도 요약한다
+    const show = v => BYTE_COLS.has(id) ? fmtBytes(Math.round(v)) : (Math.round(v * 100) / 100).toLocaleString("ko-KR") + (id === "took" ? " ms" : "");
+    parts.push(["최소", show(s.low)], ["평균", show(s.mean)], ["최대", show(s.high)], ...(id === "took" ? [] : [["합계", show(s.sum)]]));
+  }
+  $("stSum").replaceChildren(...parts.map(([k, v]) => el("span", {}, k + " ", el("b", { textContent: v }))));
+  if (d.more) $("stSum").append(el("span", { textContent: `건수가 많은 ${num(d.rows.length)}종류만 보입니다(찾기는 전체에서 합니다)` }));
+  if (d.need_head || d.pending) {
+    const b = el("button", { type: "button", className: "primary", textContent: d.need_head ? "헤더 읽기" : "본문 읽기" });
+    b.onclick = async () => {
+      b.disabled = true; b.textContent = "읽는 중…";
+      try {
+        if (!state.watching) await post(d.need_head ? "/api/headers" : "/api/analyze", filterOpts("http"));
+        watchJob();
+        while (state.watching) await new Promise(r => setTimeout(r, 200));
+        if ($("statDlg").open) loadStats();
+      } catch (e) { $("stNote").replaceChildren(e.message); }
+    };
+    $("stNote").replaceChildren(d.need_head ? "헤더를 아직 읽지 않아 값이 비어 있습니다." : `본문을 아직 읽지 않은 요청 ${num(d.pending)}건은 '값 없음'으로 셌습니다.`, b);
+    $("stNote").hidden = false;
+  }
+  drawStats();
+}
+const BYTE_COLS = new Set(["bytes", "c2s", "s2c", "req_len", "resp_len"]);
+function statRows() {
+  const id = $("stCol").value, find = $("stFind").value.trim().toLowerCase(), [by, dir] = st.sort;
+  const rows = st.data.rows.map(([v, n, ips, a, z]) => ({ v, n, ips, a, z, share: n / (st.data.summary.total || 1) }));
+  const empty = v => v == null || v === "";
+  return rows.filter(r => !find || statText(id, r.v).toLowerCase().includes(find) || (id === "uri" && plainUrl(String(r.v)).toLowerCase().includes(find)))
+    .sort((x, y) => {
+      if (by !== "v") return (x[by] - y[by]) * dir;
+      if (empty(x.v) || empty(y.v)) return empty(x.v) - empty(y.v);
+      return (typeof x.v === "number" && typeof y.v === "number" ? x.v - y.v : tblText(x.v).localeCompare(tblText(y.v), "ko", { numeric: true })) * dir;
+    });
+}
+function drawStats() {
+  if (!st.data) return;
+  const id = $("stCol").value, rows = statRows(), top = Math.max(1e-9, ...st.data.rows.map(r => r[1])) / (st.data.summary.total || 1);
+  $("stHead").replaceChildren(...STAT_COLS.map(([key, label, cls]) => {
+    const th = el("th", { textContent: label + (st.sort[0] === key ? (st.sort[1] > 0 ? " ▲" : " ▼") : ""), className: cls || "", title: "누르면 정렬" });
+    th.onclick = () => { st.sort = [key, st.sort[0] === key ? -st.sort[1] : key === "v" || key === "a" ? 1 : -1]; drawStats(); };
+    return th;
+  }));
+  $("stRows").replaceChildren(...rows.map(r => {
+    const text = statText(id, r.v), pct = r.share * 100;
+    const tr = el("tr", { title: "누르면 이 값만 봅니다" },
+      el("td", { className: "v", textContent: BYTE_COLS.has(id) && typeof r.v === "number" ? fmtBytes(r.v) : text, title: BYTE_COLS.has(id) && r.v ? num(r.v) + "바이트" : (id === "uri" && plainUrl(text)) || text.slice(0, 2000) }),
+      el("td", { className: "num", textContent: num(r.n) }),
+      el("td", { className: "share" }, el("div", { className: "bar" }, el("i", { style: `width:${(r.share / top * 110).toFixed(1)}px` }), el("span", { textContent: (pct > 0 && pct < 0.1 ? "0.1% 미만" : pct.toFixed(1) + "%") }))),
+      el("td", { className: "num", textContent: num(r.ips) }), el("td", { textContent: fmtTime(r.a) }), el("td", { textContent: fmtTime(r.z) }));
+    tr.onclick = () => { if (!String(getSelection())) pickStat(id, r.v); };
+    return tr;
+  }));
+  if (!rows.length) $("stRows").replaceChildren(el("tr", {}, el("td", { colSpan: STAT_COLS.length, className: "muted", textContent: st.data.rows.length ? "찾는 글자가 든 값이 없습니다." : "조건에 맞는 항목이 없습니다." })));
+}
+function pickStat(id, v) {  // 고른 값만 목록에서 본다
+  const undo = undoPoint(), oldQuery = $("fQuery").value, from = state.tab;
+  if (id === "uri" && $("stPath").checked && v) {  // 주소의 ? 앞이 같은 것
+    if (!putCond(`http.request.uri matches "^${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/"/g, '\\"')}(\\?|$)"`)) { $("statDlg").close(); return; }
+  } else {
+    if (st.explode && st.explode.id === id) {  // 목록 안의 키: 목록도 한 건씩 풀어야 그 값으로 거를 수 있다
+      state.explode = st.explode.by;
+      if (!state.cols.includes(id)) state.cols.push(id);
+    }
+    state.filters[st.tab][id] = { values: [v == null || v === "" ? null : v] };
+  }
+  $("statDlg").close();
+  if (state.tab === st.tab) reload(); else setTab(st.tab);
+  toast(`이 값만 봅니다: ${statText(id, v).slice(0, 60)}`, () => { $("fQuery").value = oldQuery; if (state.tab !== from) setTab(from); undo(); });
+}
+$("stCol").onchange = $("stPath").onchange = () => { $("stFind").value = ""; loadStats(); };
+$("stFind").oninput = () => {
+  if (!st.more) return drawStats();
+  clearTimeout(st.timer);
+  st.timer = setTimeout(() => loadStats(true), 300);
+};
+$("stClose").onclick = () => $("statDlg").close();
+$("stSave").onclick = () => {
+  if (!st.data) return;
+  const id = $("stCol").value, rows = statRows();
+  saveCsv(`값통계_${id}`, ["값", "건수", "비율(%)", "출발지 IP 수", "처음", "마지막"],
+    rows.map(r => [r.v ?? "", r.n, Math.round(r.share * 10000) / 100, r.ips, fmtTime(r.a), fmtTime(r.z)]));
+  flashButton("stSave", `${num(rows.length)}건 저장함 (다운로드 폴더)`);
+};
+// 표를 CSV 파일로 받는다(엑셀이 한글을 읽도록 BOM을 붙인다)
+function saveCsv(name, head, rows) {
+  const quote = s => /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  const lines = [head.map(quote).join(","), ...rows.map(r => r.map(v => quote(guardCell(v))).join(","))];
+  const url = URL.createObjectURL(new Blob(["\ufeff" + lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" }));
+  el("a", { href: url, download: name.replace(/[^\w가-힣.-]+/g, "_").slice(0, 100) + ".csv" }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 // ---------------------------------------------------------------- JSON 본문의 목록(배열)을 표로
 const tbl = { lists: [], cols: [], rows: [], shown: [], sort: null, file: "", path: "" };
@@ -1682,12 +1994,7 @@ $("tPick").onchange = pickTable;
 $("tFind").oninput = drawTable;
 $("tClose").onclick = () => $("tableDlg").close();
 $("tSave").onclick = () => {
-  const quote = s => /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-  const lines = [tbl.cols.map(quote).join(","), ...tbl.shown.map(([, r]) => tbl.cols.map(c => quote(guardCell(r[c]))).join(","))];
-  const url = URL.createObjectURL(new Blob(["\ufeff" + lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" }));
-  const name = `${tbl.file}${tbl.path ? "_" + tbl.path.replace(/[^\w가-힣.-]+/g, "_").slice(0, 60) : ""}.csv`;
-  el("a", { href: url, download: name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  saveCsv(tbl.file + (tbl.path ? "_" + tbl.path.replace(/[^\w가-힣.-]+/g, "_").slice(0, 60) : ""), tbl.cols, tbl.shown.map(([, r]) => tbl.cols.map(c => r[c])));
   flashButton("tSave", `${num(tbl.shown.length)}건 저장함 (다운로드 폴더)`);
 };
 // 창이 떠 있는 동안에는 화면 아래 알림이 가려지므로, 누른 단추의 글자로 결과를 알린다
@@ -1704,25 +2011,26 @@ $("tCopy").onclick = () => {
     () => flashButton("tCopy", `${num(tbl.shown.length)}건 복사함`), () => flashButton("tCopy", "복사하지 못했습니다"));
 };
 
-async function openDetail(flowId, focusId, tr) {
+async function openDetail(flowId, focusId, tr, stay) {  // stay: 방향키로 옮겨 다니는 중(받는 동안 앞의 내용을 그대로 둔다)
   document.querySelectorAll("tr.sel").forEach(n => n.classList.remove("sel"));
   tr.classList.add("sel");
   state.selected = tr.dataset.key;
   const box = $("detail");
-  box.hidden = false;
+  box.hidden = $("split").hidden = false;
   const top = (title, ...more) => {
-    const close = el("button", { type: "button", className: "close", textContent: "닫기 ✕", title: "닫기 (Esc, 또는 같은 줄을 다시 누르기)" });
+    const close = el("button", { type: "button", className: "close", textContent: "닫기 [Esc]", title: "닫기 (같은 줄을 다시 눌러도 닫힙니다)" });
     close.onclick = closeDetail;
-    return el("div", { className: "top" }, el("h2", { textContent: title }), ...more, close);
+    return el("div", { className: "top" }, el("h2", { textContent: title }),
+      el("span", { className: "keys", textContent: "[↑][↓] 다른 줄", title: "방향키로 목록의 윗줄·아랫줄을 이어서 봅니다" }), ...more, close);
   };
-  box.replaceChildren(top("불러오는 중…"));
-  box.scrollTop = 0;
+  if (!stay) { box.replaceChildren(top("불러오는 중…")); box.scrollTop = 0; }
   let d;
   try { d = await api("/api/flow?id=" + flowId); }
   catch (e) { box.replaceChildren(top("열지 못했습니다"), el("p", { className: "s4", textContent: e.message })); return; }
   if (state.selected !== tr.dataset.key) return;
+  box.scrollTop = 0;
   const f = d.flow;
-  const save = el("a", { href: "/api/flow.pcap?id=" + f.id }, el("button", { type: "button", textContent: "이 연결만 pcap으로 저장" }));
+  const save = el("a", { href: "/api/flow.pcap?id=" + f.id }, el("button", { type: "button", textContent: "pcap으로 저장", title: "이 연결만 잘라 pcap 파일로 저장합니다" }));
   const facts = [["프로토콜", f.app], ["시작", fmtTime(f.first)], ["끝", fmtTime(f.last)],
     ["패킷 / 크기", `${num(f.pkts)}개 / ${fmtBytes(f.bytes)}`],
     ["본문", `보냄 ${fmtBytes(f.c2s)}, 받음 ${fmtBytes(f.s2c)}`], ["Host / 도메인", f.info || "-"]];
@@ -1749,7 +2057,7 @@ async function openDetail(flowId, focusId, tr) {
       if (mine) focus = tx;
       box.append(tx);
     }
-    if (focus) focus.scrollIntoView({ block: "nearest" });
+    if (focus && d.http.length > 1) focus.scrollIntoView({ block: "start" });  // 고른 요청이 맨 위에 오게
   }
   const p = d.preview;
   if (p.segments.length) {
@@ -1968,7 +2276,7 @@ const readHeaders = () => { $("banner").hidden = true; startJob("/api/headers", 
 // 목록 위 안내: 헤더 열·조건을 쓰는데 헤더를 아직 안 읽었거나, 본문 키를 쓰는데 본문을 아직 안 읽은 요청이 있을 때
 function showNeeds(pending, needHead) {
   const want = state.wantHead;
-  state.wantHead = false;
+  state.wantHead = want && needHead && state.watching;  // 다른 작업이 도는 중: 끝나면 이어서 읽는다(watchJob)
   $("banner").hidden = !pending && !needHead;
   if (needHead) {
     $("bannerText").textContent = "헤더를 아직 읽지 않아 헤더 열과 헤더 조건이 비어 있습니다. pcap을 한 번 다시 읽으면 채워집니다(한 번만 하면 됩니다).";
@@ -2052,6 +2360,7 @@ async function watchJob() {
     box.replaceChildren("작업 상태를 확인하지 못했습니다: " + e.message);
   } finally {
     state.watching = false;
+    if (state.wantHead && state.tab === "http" && !state.loading) reload(true);
   }
 }
 
@@ -2155,6 +2464,7 @@ $("kApply").onclick = () => {
   const added = [...kd.picked].filter(k => !state.cols.includes(k))
     .sort((a, b) => (order.indexOf(a) + 1 || 1e9) - (order.indexOf(b) + 1 || 1e9));
   state.cols = [...state.cols.filter(k => kd.picked.has(k)), ...added];
+  if (state.cols.length > COLS_MAX) { state.cols.length = COLS_MAX; toast(`열은 ${COLS_MAX}개까지라 앞의 ${COLS_MAX}개만 추가했습니다`); }
   state.explode = kd.explode;
   const sort = state.sort.http[0];
   if (/^c\d+$/.test(sort) || (ADDABLE.test(sort) && !state.cols.includes(sort))) state.sort.http = ["ts", "asc"];
@@ -2275,6 +2585,20 @@ async function choosePcap() {
   if (path) loadPcap(path);
 }
 $("openBtn").onclick = $("startPick").onclick = choosePcap;
+$("title").onclick = async e => {  // 파일 이름을 누르면 최근에 연 파일로 바로 바꾼다
+  if (!$("title").classList.contains("pickable")) return;
+  e.stopPropagation();
+  let files = [];
+  try { files = (await api("/api/recent")).recent.filter(p => p !== openState.path); } catch (err) { return toast(err.message); }
+  const items = [el("div", { className: "head", textContent: files.length ? "최근에 연 파일" : "최근에 연 다른 파일이 없습니다" })];
+  for (const path of files) {
+    const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+    const d = el("div", { title: path }, el("b", { textContent: path.slice(cut + 1) }), el("span", { className: "muted", textContent: "   " + path.slice(0, cut) }));
+    d.onclick = async () => { $("cmenu").hidden = true; if (await canLeave()) loadPcap(path); };
+    items.push(d);
+  }
+  showMenu(e, items);
+};
 $("pathForm").onsubmit = async e => {
   e.preventDefault();
   if ($("pathIn").value.trim()) loadPcap($("pathIn").value);
