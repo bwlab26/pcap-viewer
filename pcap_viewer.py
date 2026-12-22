@@ -20,6 +20,8 @@ if sys.version_info < (3, 11):
 
 import argparse
 import array
+import base64
+import binascii
 import bisect
 import contextlib
 import csv
@@ -48,7 +50,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, parse_qsl, quote, unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, unquote_plus, unquote_to_bytes, urlsplit
 
 if os.name == "nt":
     import msvcrt
@@ -108,6 +110,9 @@ FLOW_COLS = {k: "f." + k for k in ("cip", "cport", "sip", "sport", "app", "pkts"
 HTTP_COLS = {"cip": "f.cip", "cport": "f.cport", "sip": "f.sip", "sport": "f.sport", "method": "h.method",
              "host": "h.host", "uri": "h.uri", "status": "h.status", "resp_type": "h.resp_type",
              "req_len": "h.req_len", "resp_len": "h.resp_len", "fname": "h.fname", "req_type": "h.req_type", "took": TOOK}
+# 시간 그래프 막대 하나의 너비(초): 사람이 읽기 쉬운 단위로
+TIME_STEPS = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800,
+              3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800, 2592000)
 ALERT_SORT = {"sev": "a.sev", "n": "a.n", "rule": "a.rule", "ts": "h.ts", "cip": "f.cip", "sip": "f.sip", "sport": "f.sport",
               "method": "h.method", "host": "h.host", "uri": "h.uri", "status": "h.status", "resp_len": "h.resp_len"}
 VALUES_MAX = 500         # 열 필터에 보여줄 값 종류 수
@@ -459,6 +464,103 @@ def body_rows(obj, side, path):
             parent[keys[-1]] = items
             return rows
     return [flatten(obj, side, {})]
+
+
+# ---- URL 인코딩(%EA%B0%80)·base64 풀기. 화면(pcap_viewer.html의 decodeText)과 규칙이 같아야 한다
+PERCENT = re.compile(r"%[0-9a-fA-F]{2}")
+PERCENTS = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+FORM_LIKE = re.compile(r"[A-Za-z0-9_.*%+\-]+")  # 통째로 URL 인코딩한 값: 여기서만 +를 빈칸으로 본다
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+B64_CORE = re.compile(r"[A-Za-z0-9+/]+|[A-Za-z0-9_\-]+")
+B64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/_\-]{16,}={0,2}|[A-Za-z0-9+/_\-]{6,}={1,2})(?![A-Za-z0-9+/_=\-])")
+HEX = re.compile(r"[0-9a-fA-F]+")
+DATA_URI = re.compile(r"data:[\w.+/\-]*(?:;[\w=.\-]+)*;base64,", re.I | re.A)
+SHORT_TEXT = re.compile(r"""\{"[\x20-\x7e]*|[A-Za-z0-9 ._@:/\-=&\u3131-\u318e\uac00-\ud7a3]+""")
+LONG_TEXT = re.compile("[\\t\\r\\n\\x20-\\x7e\\u00a0-\\u024f\\u0400-\\u04ff\\u2010-\\u2027\\u2030-\\u205e\\u20a9\\u20ac\\u2100-\\u27bf"
+                       "\\u3000-\\u30ff\\u3130-\\u318f\\u3400-\\u9fff\\uac00-\\ud7a3\\uff00-\\uffef\\U0001f300-\\U0001faff]+")
+HANGUL_BYTES = re.compile(rb"(?:[\t\r\n\x20-\x7e]|[\xb0-\xc8][\xa1-\xfe])+")  # EUC-KR 한글과 영문만
+JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+
+
+def url_text(s):
+    """%XX를 글자로. UTF-8이 아니면 EUC-KR로 본다. 바뀐 것이 없으면 None."""
+    if not PERCENT.search(s):
+        return None
+    if FORM_LIKE.fullmatch(s):
+        s = s.replace("+", " ")
+    odd = False
+
+    def run(match, last=False):
+        nonlocal odd
+        data = unquote_to_bytes(match[0])
+        for enc in ("utf-8", "cp949"):
+            try:
+                return data.decode(enc)
+            except UnicodeDecodeError:
+                odd = True
+        return match[0]
+    out = PERCENTS.sub(run, s)
+    if odd and s.isascii():  # EUC-KR은 글자의 뒤 바이트가 그냥 영문자일 수 있어 통째로도 풀어 본다
+        try:
+            out = unquote_to_bytes(s).decode("cp949")
+        except UnicodeDecodeError:
+            pass
+    out = CONTROL.sub(lambda m: f"%{ord(m[0]):02X}", out)  # 안 보이는 글자는 %00처럼 적힌 채로 둔다
+    return None if out == s else out
+
+
+def b64_text(s, least):
+    """base64를 풀어 읽을 수 있는 글자가 나오면 그 글자를, 아니면 None. least: 이보다 짧으면 보지 않는다."""
+    uri = DATA_URI.match(s)
+    if uri:
+        s, least = s[uri.end():], 4
+    s = s.strip(" \t\r\n").replace("\r", "").replace("\n", "")
+    core = s[:-2] if s.endswith("==") else s[:-1] if s.endswith("=") else s
+    pad = len(s) - len(core)
+    if len(s) < least or len(core) % 4 == 1 or (pad and len(s) % 4) or (not pad and len(s) % 4 and len(s) < 16):
+        return None
+    if not B64_CORE.fullmatch(core) or HEX.fullmatch(core):  # 숫자·해시는 base64로 보지 않는다
+        return None
+    core = core.replace("-", "+").replace("_", "/")
+    try:
+        data = base64.b64decode(core + "=" * (-len(core) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(data).decode().rstrip("=") != core:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp949", "replace") if len(core) >= 16 and HANGUL_BYTES.fullmatch(data) else None
+    return text if (SHORT_TEXT if len(data) < 12 else LONG_TEXT).fullmatch(text) else None
+
+
+def decode_text(s, url=True, b64=True):
+    """URL 인코딩과 base64를 푼 글자. 겹쳐 있으면 다섯 겹까지 푼다. 풀 것이 없으면 그대로."""
+    if s.lstrip()[:1] in ("{", "["):  # JSON이면 글자 값마다 따로 푼다
+        try:
+            json.loads(s)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            def each(match):
+                old = json.loads(match[0], strict=False)
+                new = decode_text(old, url, b64)
+                return match[0] if new == old else json.dumps(new, ensure_ascii=False)
+            return JSON_STRING.sub(each, s)
+    for _ in range(5):
+        new = url_text(s) if url else None
+        if new is None and b64:
+            new = b64_text(s, 8)
+        if new is None:
+            break
+        s = new
+    if b64:  # 글 가운데 섞인 것(토큰, Authorization 헤더, 쿠키)
+        def token(match):
+            new = b64_text(match[0], 8)
+            return match[0] if new is None else (url_text(new) if url else None) or new
+        s = B64_TOKEN.sub(token, s)
+    return s
 
 
 def csv_cell(value):
@@ -870,13 +972,18 @@ def pick_file(initial):
     return join_paths(json.loads(lines[-1]))
 
 
-def tz_label(ts):
-    """이 PC의 시간대를 'UTC+09:00' 모양으로. 화면과 CSV의 시각은 모두 이 시간대다."""
+def utc_offset(ts):
+    """그 시각에 이 PC의 시간대가 UTC보다 몇 초 빠른지."""
     try:
         offset = datetime.fromtimestamp(ts or 0).astimezone().utcoffset()
     except (OSError, OverflowError, ValueError):  # 1970년 근처나 터무니없는 시각은 윈도우가 바꾸지 못한다
         offset = datetime.now().astimezone().utcoffset()
-    minutes = int(offset.total_seconds() // 60)
+    return offset.total_seconds()
+
+
+def tz_label(ts):
+    """이 PC의 시간대를 'UTC+09:00' 모양으로. 화면과 CSV의 시각은 모두 이 시간대다."""
+    minutes = int(utc_offset(ts) // 60)
     return f"UTC{'+' if minutes >= 0 else '-'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
 
 
@@ -973,7 +1080,8 @@ class Viewer:
         self.counts = None             # (연결 수, HTTP 줄 수, 요청 수): 색인은 바뀌지 않으므로 한 번만 센다
         self.body_count = 0            # 본문을 읽어 둔 요청 수
         self.rev = 0                   # 본문 저장소가 바뀔 때마다 오른다(조회 결과 캐시를 버리는 기준)
-        self.host_cache = {}           # 조건 → IP별 통계 결과
+        self.host_cache = {}           # 조건 → IP별 통계·시간 그래프 결과
+        self.span = None               # 연결 전체의 (처음, 마지막) 시각. 시간 그래프의 가로 범위
         self.totals = {}               # 조건 → 건수. 같은 조건으로 다음 쪽을 볼 때 다시 세지 않는다
         self.workers = max(1, min(6, (os.cpu_count() or 2) // 2))
         self.eager_bodies = True       # 색인할 때 본문도 같이 읽는다(러스트 색인기만)
@@ -997,7 +1105,7 @@ class Viewer:
             text = str(e).lower()
             if any(part in text for part in INDEX_TROUBLE):
                 self.broken = True
-                return ("색인 파일이 없어졌거나 깨졌습니다. 오른쪽 위 'pcap 열기…'에서 이 파일을 다시 열면 "
+                return ("색인 파일이 없어졌거나 깨졌습니다. 위쪽 'pcap 열기…'에서 이 파일을 다시 열면 "
                         "색인을 새로 만듭니다.")
             if "disk is full" in text:
                 return "디스크에 남은 공간이 없습니다."
@@ -1533,6 +1641,67 @@ class Viewer:
             con.close()
         return dict(need, summary=dict(s), rows=[list(r) for r in rows[:STATS_MAX]], more=len(rows) > STATS_MAX)
 
+    def timeline(self, q):
+        """시간 그래프용: 지금 목록에 있는 것을 시각별 칸으로 나눠 센다. 연결은 시작 시각, 요청은 요청 시각의 칸에 넣는다.
+        rows는 [칸 번호, 종류, 건수, 크기]. early는 기간 전에 시작해 그래프에 넣을 자리가 없는 연결의 수."""
+        tab = q.get("tab")
+        kind = ("CASE WHEN EXISTS(SELECT 1 FROM bd.finding x WHERE x.hid = h.id) THEN 'alert' WHEN h.status >= 400 THEN 'err' "
+                "WHEN h.status IS NULL THEN 'none' ELSE 'ok' END")
+        explode = None
+        if tab in ("flows", "hosts"):
+            cond, params, results, _ = self.where(q)
+            base, ts, size = "FROM flows f", "f.first", "f.bytes"
+            kind = "CASE WHEN f.app IN ('HTTP', 'TLS', 'DNS') THEN f.app ELSE 'etc' END"
+        else:
+            ts, size = "h.ts", "h.resp_len"
+            cols, explode = self.key_columns(q)
+            q = dict(q, cols=cols if explode else [])  # 배열을 행으로 풀었으면 목록과 같은 줄 수로, 아니면 열은 필요 없다
+            if tab == "alerts":
+                p, base, cond, params = self.alert_parts(q)
+                kind = "a.sev"
+            else:
+                p = self.http_parts(q, files=tab == "files")
+                base, params, cond = p["base"], p["params"], " WHERE " + p["sql"] if p["sql"] else ""
+            results = p["results"]
+        con = self.connect(results)
+        try:
+            if self.span is None:
+                self.span = tuple(con.execute("SELECT MIN(first), MAX(last) FROM flows").fetchone())
+            lo, hi = self.span
+            if lo is None:
+                return {"n": 0, "rows": []}
+            if q.get("tfrom") not in (None, ""):
+                lo = max(lo, float(q["tfrom"]))
+            if q.get("tto") not in (None, ""):
+                hi = min(hi, float(q["tto"]))
+            if hi < lo:  # pcap에 없는 기간
+                return {"n": 0, "rows": []}
+            try:
+                bins = max(10, min(int(q.get("bins") or 120), 400))
+            except (TypeError, ValueError):
+                raise ValueError("bins에는 숫자를 넣어야 합니다.")
+            step = next((s for s in TIME_STEPS if (hi - lo) / s <= bins), None) if hi > lo else 1
+            if step is None:  # 시각이 깨져 수십 년에 걸친 파일
+                step = math.ceil((hi - lo) / bins / 86400) * 86400
+            zone = utc_offset(lo)  # 칸의 경계를 이 PC 시간대의 정각에 맞춘다
+            t0 = math.floor((lo + zone) / step) * step - zone
+            sql = (f"SELECT MAX(-1, CAST(({ts} - ?) / ? AS INT) - ({ts} < ?)) AS k, {kind} AS s, COUNT(*), "
+                   f"{'NULL' if explode else f'TOTAL({size})'} {base}{cond} GROUP BY 1, 2")
+            params = [t0, step, t0] + params
+            key = (sql, tuple(params), tuple((r["keyword"], side) for r, side in results), self.rev)
+            found = self.host_cache.get(key)
+            if found is None:
+                found = [list(r) for r in con.execute(sql, params)]
+                with self.job_lock:
+                    if len(self.host_cache) >= 16:
+                        self.host_cache.clear()
+                    self.host_cache[key] = found
+        finally:
+            con.close()
+        n = int((hi - t0) / step) + 1
+        early = sum(r[2] for r in found if r[0] < 0)
+        return {"t0": t0, "step": step, "n": n, "early": early, "rows": [[min(r[0], n - 1), *r[1:]] for r in found if r[0] >= 0]}
+
     def keys(self, q):
         """현재 조건에 맞는 요청들의 본문에 어떤 키가 있는지(앞쪽 일부를 살펴서) 알려준다."""
         p = self.http_parts(q)
@@ -1905,8 +2074,8 @@ class Viewer:
         except (sqlite3.Error, ValueError):
             return None
 
-    def alert_rows(self, q):
-        """의심 트래픽 목록: 걸린 요청마다 한 줄. 검색식·기간은 HTTP 요청 목록과 같이 먹는다."""
+    def alert_parts(self, q):
+        """의심 트래픽 목록의 SQL 조각: (http_parts의 결과, FROM 절, WHERE 절, 값들)."""
         p = self.http_parts(q)
         inner, inner_params = [], []
         cat = str(q.get("cat", ""))
@@ -1922,8 +2091,11 @@ class Viewer:
         picked = "(SELECT hid, MAX(sev) AS sev, COUNT(*) AS n, MIN(rule) AS rule FROM bd.finding" + (
             " WHERE " + " AND ".join(inner) if inner else "") + " GROUP BY hid)"
         base = f"{p['base']} JOIN {picked} a ON a.hid = h.id"
-        cond = " WHERE " + p["sql"] if p["sql"] else ""
-        params = inner_params + p["params"]
+        return p, base, " WHERE " + p["sql"] if p["sql"] else "", inner_params + p["params"]
+
+    def alert_rows(self, q):
+        """의심 트래픽 목록: 걸린 요청마다 한 줄. 검색식·기간은 HTTP 요청 목록과 같이 먹는다."""
+        p, base, cond, params = self.alert_parts(q)
         order = ALERT_SORT.get(q.get("sort", ""), "a.sev")
         direction = "ASC" if q.get("dir") == "asc" else "DESC"
         limit, offset = page(q)
@@ -1969,7 +2141,11 @@ class Viewer:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         stem = f"{px.safe_name(str(opts.get('prefix') or '').strip() or self.stem)}_{stamp}"
         zone = tz_label(self.meta["first"])
-        parts = CsvParts(folder, stem, [f"time ({zone})"] + EXPORT_COLUMNS[1:] + p["cols"],
+        url, b64, keep = (opts.get(k) in ("1", True, 1) for k in ("dec_url", "dec_b64", "dec_keep"))
+        keep = keep and (url or b64)
+        head = [f"time ({zone})"] + EXPORT_COLUMNS[1:] + p["cols"]
+        texts = [head.index("url"), *range(len(EXPORT_COLUMNS), len(head))]  # 디코딩하는 열: 주소와 추가한 열
+        parts = CsvParts(folder, stem, head + ([f"{head[i]} (원본)" for i in texts] if keep else []),
                          int(opts.get("split_rows") or 0), int(float(opts.get("split_mb") or 0) * 1e6))
         by_ip, last_id, count = {}, None, 0
         con = self.connect(p["results"])
@@ -1977,8 +2153,15 @@ class Viewer:
             total = con.execute(f"SELECT COUNT(*) {p['base']}{cond}", p["params"]).fetchone()[0]
             for row in con.execute(f"SELECT {select} {p['base']}{cond} ORDER BY h.ts, h.id", p["params"]):
                 hid, ts, cip, cport, sip, sport, method, host, uri = row[:9]
-                parts.add([local_time(ts), cip, cport, sip, sport, method, host,
-                           f"http://{host}{uri}" if host else uri, *row[9:]])
+                cells = [local_time(ts), cip, cport, sip, sport, method, host, f"http://{host}{uri}" if host else uri, *row[9:]]
+                if url or b64:
+                    old = [cells[i] for i in texts]
+                    for i, value in zip(texts, old):
+                        if isinstance(value, str):
+                            cells[i] = decode_text(value, url, b64)
+                    if keep:
+                        cells += old
+                parts.add(cells)
                 stat = by_ip.setdefault(cip, [0, 0, ts, ts])  # [요청 수, 행 수, 처음, 마지막]
                 stat[1] += 1
                 stat[3] = ts
@@ -2394,7 +2577,7 @@ NOT_READY = {"indexing": "아직 색인을 만드는 중입니다.", "error": "�
 # 목록을 돌려주는 주소 -> (뷰어, 조건) 함수
 LISTS = {"/api/flows": Viewer.flow_rows, "/api/hosts": Viewer.host_rows, "/api/http": Viewer.http_rows,
          "/api/files": lambda v, q: v.http_rows(q, files=True), "/api/values": Viewer.values, "/api/keys": Viewer.keys,
-         "/api/stats": Viewer.stats,
+         "/api/stats": Viewer.stats, "/api/timeline": Viewer.timeline,
          "/api/alerts": Viewer.alert_rows}
 
 
