@@ -9,6 +9,8 @@
 //! 패킷을 다시 읽어 이어 붙이는 일을 본문 읽기 스레드들이 맡고, 결과는 또 다른 스레드가 본문 저장소에 쓴다.
 //!
 //! 사용: pvindex <pcap> <만들 색인 파일> [<만들 본문 저장소>]
+//!       pvindex --join <만들 색인 파일> [<만들 본문 저장소>]  표준 입력으로 받은 경로들(한 줄에 하나)을 이어진 하나로 읽는다.
+//!       위치는 파일들을 차례로 이어 놓은 것으로 매긴다(둘째 파일의 첫 바이트 = 첫 파일의 크기).
 //! 환경변수 PVINDEX_SQLITE: 불러 쓸 sqlite3 라이브러리 경로. PVINDEX_STATS: 단계별 걸린 시간을 표준 오류에 적는다.
 //!          PVINDEX_WORKERS: 본문 읽기 스레드 수. PVINDEX_FAULT: 시험용으로 본문 읽기를 일부러 실패시킨다(body.rs).
 //! 표준 출력: "P <읽은 바이트> <전체> <패킷 수>" 진행 줄, "B {...}" 본문 읽기 결과, "M {...}" 결과,
@@ -22,6 +24,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -813,41 +816,49 @@ fn hdr_clen(head: &[u8]) -> Option<i64> {
     None
 }
 
-/// \r\ncontent-disposition:[^\r\n]*?filename\*?=(?:UTF-8'')?"?([^";\r\n]+)
-fn hdr_fname(head: &[u8]) -> Option<&[u8]> {
-    const STOP: &[u8] = b"\";\r\n";
-    let at = |i: usize| head.get(i).copied();
-    let mut from = 0;
+/// 응답의 파일 이름(pcap_index.file_name). 글자셋·%인코딩·따옴표 속 '\' 같은 규칙은 파이썬 한 곳에만 두고, 여기서는
+/// 영문·숫자로 된 filename= 하나만 있는 흔한 모양만 푼다. 그 밖의 것은 헤더 값을 "\x01" + 16진수로 남기고
+/// (값이 여럿이면 줄바꿈으로 잇는다) 두 번째 값을 true로 돌려준다. 파이썬이 색인을 마무리할 때 푼다.
+fn hdr_fname(head: &[u8]) -> (String, bool) {
+    let (mut from, mut values): (usize, Vec<&[u8]>) = (0, Vec::new());
     while let Some((line, v)) = find_header(head, b"content-disposition:", from) {
-        let end = v + run_until(head, v, b"\r\n").len();
-        for q in v..end.saturating_sub(7) {
-            if !head[q..q + 8].eq_ignore_ascii_case(b"filename") {
-                continue;
-            }
-            let mut e = q + 8;
-            if at(e) == Some(b'*') {
-                e += 1;
-            }
-            if at(e) != Some(b'=') {
-                continue;
-            }
-            e += 1;
-            // 앞의 UTF-8''와 따옴표는 있으면 떼되, 뗀 뒤 이름이 비면 떼지 않은 것으로 다시 본다(정규식의 되돌아가기와 같다)
-            let mut starts = [None, Some(e)];
-            if head.len() >= e + 7 && head[e..e + 7].eq_ignore_ascii_case(b"utf-8''") {
-                starts[0] = Some(e + 7);
-            }
-            for s in starts.into_iter().flatten() {
-                let s = if at(s) == Some(b'"') { s + 1 } else { s };
-                let name = run_until(head, s, STOP);
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-        }
+        values.push(run_until(head, skip_blank(head, v), b"\r\n"));
         from = line + 1;
     }
-    None
+    let named = |v: &[u8]| v.windows(8).position(|w| w.eq_ignore_ascii_case(b"filename"));
+    if !values.iter().any(|v| named(v).is_some()) {
+        return (String::new(), false);
+    }
+    if let [value] = values[..] {
+        if let Some(name) = simple_name(value, named(value).unwrap()) {
+            return (name, false);
+        }
+    }
+    let mut out = String::from("\x01");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out += "0a";
+        }
+        value.iter().for_each(|c| out += &format!("{c:02x}"));
+    }
+    (out, true)
+}
+
+/// `attachment; filename="report.pdf"`, `attachment; filename=report.pdf`처럼 간단한 값의 이름. 아니면 None.
+fn simple_name(value: &[u8], at: usize) -> Option<String> {
+    let plain = |s: &[u8]| s.iter().all(|&c| matches!(c, b' '..=b'~') && !matches!(c, b'"' | b'\\' | b'%' | b'?' | b';'));
+    let (before, after) = (&value[..at], value[at + 8..].strip_prefix(b"=")?);
+    // 앞은 "attachment;"처럼 이름 없는 것 하나, 뒤에는 다른 것이 없어야 한다
+    let kind = before.strip_suffix(b" ").unwrap_or(before);
+    if !(before.is_empty() || (kind.ends_with(b";") && plain(&kind[..kind.len() - 1]))) {
+        return None;
+    }
+    let name = match after.strip_prefix(b"\"") {
+        Some(rest) => rest.strip_suffix(b"\"").or_else(|| rest.strip_suffix(b"\";"))?,
+        None => after,
+    };
+    let name = std::str::from_utf8(name).ok().filter(|s| plain(s.as_bytes()))?.trim_matches(' ');
+    (!name.is_empty() && name.len() <= 300).then(|| name.to_string())
 }
 
 // ---------------------------------------------------------------- 색인 만들기
@@ -866,7 +877,7 @@ struct Bodies {
     bytes: u64,
     nulls: Vec<body::Rec>, // 읽지 않고 '읽음'으로만 적을 요청(큰 연결)
     hid: u32,              // 지금까지 색인에 들어간 HTTP 줄 수(= 마지막 줄 번호)
-    ng: Option<Arc<body::Ng>>,
+    parts: body::Parts, // 지금까지 읽은 파일들의 형식(이어 읽지 않으면 하나)
     late: u64,             // 앞쪽 패킷 위치를 이미 내보내 여기서 읽지 못한 연결 수
 }
 
@@ -903,7 +914,7 @@ impl Bodies {
 
     fn send(&mut self) {
         self.bytes = 0;
-        let batch = body::Batch { jobs: std::mem::take(&mut self.batch), ng: self.ng.clone() };
+        let batch = body::Batch { jobs: std::mem::take(&mut self.batch), parts: self.parts.clone() };
         if !batch.jobs.is_empty() && self.jobs.send(batch).is_err() {
             std::process::exit(1);
         }
@@ -978,9 +989,19 @@ struct Indexer {
     size: u64,
     reported: Instant,
     body: Option<Bodies>,
+    base: u64, // 지금 읽는 파일의 시작 위치(이어 읽을 때)
+    names: u64, // 파이썬이 풀어야 할 파일 이름 수
 }
 
 impl Indexer {
+    /// 새 파일을 읽기 시작한다.
+    fn start_part(&mut self, base: u64, m: &Meta) {
+        self.base = base;
+        if let Some(b) = self.body.as_mut() {
+            Arc::make_mut(&mut b.parts).push(Arc::new(m.part(base)));
+        }
+    }
+
     /// 끝난 연결을 색인(과 본문 읽기)에 넘긴다.
     fn finish(&mut self, mut fl: Box<Flow>) {
         if let Some(b) = self.body.as_mut() {
@@ -995,9 +1016,9 @@ impl Indexer {
 
     /// pcapng의 섹션·인터페이스 표가 바뀌면 본문 읽기 쪽이 쓸 사본을 새로 만든다.
     fn set_ng(&mut self, m: &Meta) {
+        let base = self.base;
         if let Some(b) = self.body.as_mut() {
-            b.ng = Some(Arc::new(body::Ng { starts: m.section_starts.clone(), sections: m.sections.clone(),
-                                            interfaces: m.interfaces.clone(), le: m.le }));
+            *Arc::make_mut(&mut b.parts).last_mut().unwrap() = Arc::new(m.part(base));
         }
     }
 
@@ -1036,6 +1057,7 @@ impl Indexer {
     }
 
     fn packet(&mut self, off: u64, ts: f64, wirelen: u32, linktype: u32, data: &[u8]) {
+        let off = self.base + off;
         self.count += 1;
         if self.first_ts.is_none() {
             self.first_ts = Some(ts);
@@ -1144,7 +1166,9 @@ impl Indexer {
                 row.resp_type = Some(hdr_ctype(head).map(|v| strip(&text(v, 200)).to_string()).unwrap_or_default());
                 row.resp_len = hdr_clen(head);
                 row.resp_ts = Some(ts);
-                row.fname = hdr_fname(head).map(|v| strip(&unquote(&text(v, 300))).to_string()).unwrap_or_default();
+                let (name, raw) = hdr_fname(head);
+                row.fname = name;
+                self.names += raw as u64;
                 if let Some(b) = body.as_mut() {
                     b.row(fl, &row.method, &row.uri);
                 }
@@ -1205,6 +1229,64 @@ struct Meta {
     skipped: u64,
 }
 
+impl Meta {
+    /// 파일의 형식을 알아낸다. 알 수 없으면 오류 이름(pcap_index.NATIVE_ERRORS)을 알리고 끝낸다.
+    fn read(f: &mut File) -> Meta {
+        let mut m = Meta {
+            pcapng: false, le: true, div: 1e6, linktype: None, limit: 0, interfaces: Vec::new(), base: 0,
+            section_starts: Vec::new(), sections: Vec::new(), read_to: 0, breaks: 0, skipped: 0,
+        };
+        let mut magic = [0u8; 4];
+        let got = read_some(f, &mut magic);
+        if got == 4 && magic == [0x0a, 0x0d, 0x0d, 0x0a] {
+            m.pcapng = true;
+            return m;
+        }
+        (m.le, m.div) = match (got, magic) {
+            (4, [0xd4, 0xc3, 0xb2, 0xa1]) => (true, 1e6),
+            (4, [0xa1, 0xb2, 0xc3, 0xd4]) => (false, 1e6),
+            (4, [0x4d, 0x3c, 0xb2, 0xa1]) => (true, 1e9),
+            (4, [0xa1, 0xb2, 0x3c, 0x4d]) => (false, 1e9),
+            _ => fail("notpcap"),
+        };
+        let mut rest = [0u8; 20];
+        if read_some(f, &mut rest) < 20 {
+            fail("header");
+        }
+        let snaplen = rd32(&rest, 12, m.le);
+        m.linktype = Some(rd32(&rest, 16, m.le) & 0x0FFF_FFFF);
+        // 패킷 하나의 최대 크기. 머리말의 snaplen이 이상하거나 작게 적힌 파일도 있어 넉넉히 잡는다
+        m.limit = (if snaplen <= MAX_PACKET { snaplen } else { 0 }).max(262144);
+        m.read_to = 24;
+        m
+    }
+
+    /// 본문 읽기 스레드가 패킷을 다시 읽을 때 쓸 형식.
+    fn part(&self, start: u64) -> body::Part {
+        body::Part { start, pcapng: self.pcapng, le: self.le, linktype: self.linktype.unwrap_or(0),
+                     starts: self.section_starts.clone(), sections: self.sections.clone(), interfaces: self.interfaces.clone() }
+    }
+
+    /// 파이썬 쪽이 meta 표에 넣을 값(JSON). pcap_index.finish_meta가 마무리한다.
+    fn json(&self, start: u64, size: u64, packets: u64, first: Option<f64>, last: f64) -> String {
+        let endian = |le: bool| if le { "<" } else { ">" };
+        let opt = |v: Option<f64>| v.map_or("null".to_string(), py_float);
+        let mut j = format!("\"format\":\"{}\",\"endian\":\"{}\"", if self.pcapng { "pcapng" } else { "pcap" }, endian(self.le));
+        let linktype = self.linktype.map_or("null".to_string(), |v| v.to_string());
+        if self.pcapng {
+            let ifaces: Vec<String> = self.interfaces.iter().map(|&(l, d)| format!("[{l},{}]", py_float(d))).collect();
+            let starts: Vec<String> = self.section_starts.iter().map(u64::to_string).collect();
+            let sections: Vec<String> = self.sections.iter().map(|&(b, le)| format!("[{b},\"{}\"]", endian(le))).collect();
+            j += &format!(",\"interfaces\":[{}],\"linktype\":{linktype},\"base\":{},\"section_starts\":[{}],\"sections\":[{}]",
+                          ifaces.join(","), self.base, starts.join(","), sections.join(","));
+        } else {
+            j += &format!(",\"div\":{},\"linktype\":{linktype},\"limit\":{}", py_float(self.div), self.limit);
+        }
+        format!("{{{j},\"read_to\":{},\"breaks\":{},\"skipped\":{},\"start\":{start},\"size\":{size},\"packets\":{packets},\
+                 \"first\":{},\"last\":{}}}", self.read_to, self.breaks, self.skipped, opt(first), opt(first.map(|_| last)))
+    }
+}
+
 fn read_some(f: &mut File, buf: &mut [u8]) -> usize {
     let mut got = 0;
     while got < buf.len() {
@@ -1225,9 +1307,9 @@ fn read_at(f: &mut File, pos: u64, buf: &mut [u8]) -> usize {
 
 /// 읽는 스레드: 파일을 앞에서 뒤로 READ_BLOCK씩 읽어 넘긴다. 덩어리는 버퍼의 HEADROOM 뒤에 담는다.
 /// (위치, 세대) 명령을 받으면 그 위치부터 다시 읽고, 넘기는 덩어리마다 세대를 붙여 옛 덩어리와 구분한다.
-/// READ_BLOCK보다 짧은 덩어리는 파일 끝이라는 뜻이고, 그 뒤로는 다음 명령을 기다린다.
-fn reader(mut f: File, cmd: Receiver<(u64, u64)>, data: SyncSender<(u64, Vec<u8>, usize)>, spare: Receiver<Vec<u8>>) {
-    let (mut gen, mut idle) = (0, true);
+/// READ_BLOCK보다 짧은 덩어리는 파일 끝이라는 뜻이고, 그 뒤로는 다음 명령을 기다린다. limit: 여기까지만 읽는다.
+fn reader(mut f: File, limit: u64, cmd: Receiver<(u64, u64)>, data: SyncSender<(u64, Vec<u8>, usize)>, spare: Receiver<Vec<u8>>) {
+    let (mut gen, mut idle, mut at) = (0, true, 0u64);
     loop {
         let order = if idle {
             match cmd.recv() {
@@ -1243,11 +1325,13 @@ fn reader(mut f: File, cmd: Receiver<(u64, u64)>, data: SyncSender<(u64, Vec<u8>
         };
         if let Some((pos, new)) = order {
             f.seek(SeekFrom::Start(pos)).expect("seek");
-            (gen, idle) = (new, false);
+            (gen, idle, at) = (new, false, pos);
             continue;
         }
         let mut buf = spare.try_recv().unwrap_or_else(|_| vec![0u8; HEADROOM + READ_BLOCK]);
-        let got = read_some(&mut f, &mut buf[HEADROOM..]);
+        let room = limit.saturating_sub(at).min(READ_BLOCK as u64) as usize;
+        let got = read_some(&mut f, &mut buf[HEADROOM..HEADROOM + room]);
+        at += got as u64;
         idle = got < READ_BLOCK;
         if data.send((gen, buf, HEADROOM + got)).is_err() {
             return;
@@ -1555,47 +1639,31 @@ fn main() {
         return;
     }
     if args.len() != 3 && args.len() != 4 {
-        eprintln!("사용: pvindex <pcap> <만들 색인 파일> [<만들 본문 저장소>]");
+        eprintln!("사용: pvindex <pcap 또는 --join> <만들 색인 파일> [<만들 본문 저장소>]");
         std::process::exit(64);
     }
     let out_path = args[2].to_str().expect("색인 경로를 읽을 수 없습니다");
     let body_path = args.get(3).map(|p| p.to_str().expect("본문 저장소 경로를 읽을 수 없습니다").to_string());
 
     let began = Instant::now();
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut open, 0x0800_0000); // 앞에서 뒤로 읽는다고 알려 준다
-    let mut f = open.open(&args[1]).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
-    let size = f.metadata().expect("파일 정보를 읽을 수 없습니다").len();
-
-    // 파일 형식 알아내기
-    let mut m = Meta {
-        pcapng: false, le: true, div: 1e6, linktype: None, limit: 0, interfaces: Vec::new(), base: 0,
-        section_starts: Vec::new(), sections: Vec::new(), read_to: 0, breaks: 0, skipped: 0,
-    };
-    let mut magic = [0u8; 4];
-    let got = read_some(&mut f, &mut magic);
-    if got == 4 && magic == [0x0a, 0x0d, 0x0d, 0x0a] {
-        m.pcapng = true;
+    let joined = args[1] == "--join";
+    let paths: Vec<PathBuf> = if joined {
+        let mut list = String::new();
+        std::io::stdin().read_to_string(&mut list).expect("파일 목록을 읽을 수 없습니다");
+        list.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()
     } else {
-        (m.le, m.div) = match (got, magic) {
-            (4, [0xd4, 0xc3, 0xb2, 0xa1]) => (true, 1e6),
-            (4, [0xa1, 0xb2, 0xc3, 0xd4]) => (false, 1e6),
-            (4, [0x4d, 0x3c, 0xb2, 0xa1]) => (true, 1e9),
-            (4, [0xa1, 0xb2, 0x3c, 0x4d]) => (false, 1e9),
-            _ => fail("notpcap"),
-        };
-        let mut rest = [0u8; 20];
-        if read_some(&mut f, &mut rest) < 20 {
-            fail("header");
-        }
-        let snaplen = rd32(&rest, 12, m.le);
-        m.linktype = Some(rd32(&rest, 16, m.le) & 0x0FFF_FFFF);
-        // 패킷 하나의 최대 크기. 머리말의 snaplen이 이상하거나 작게 적힌 파일도 있어 넉넉히 잡는다
-        m.limit = (if snaplen <= MAX_PACKET { snaplen } else { 0 }).max(262144);
-        m.read_to = 24;
+        vec![PathBuf::from(&args[1])]
+    };
+    // 파일 형식 알아내기. (경로, 시작 위치, 크기)와 meta. 형식이 틀린 파일이 하나라도 있으면 색인을 만들지 않는다
+    let (mut files, mut metas, mut size): (Vec<body::Piece>, Vec<Meta>, u64) = (Vec::new(), Vec::new(), 0);
+    for path in paths {
+        let mut f = File::open(&path).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
+        let len = f.metadata().expect("파일 정보를 읽을 수 없습니다").len();
+        metas.push(Meta::read(&mut f));
+        files.push(body::Piece { path, start: size, size: len });
+        size += len;
     }
+    let files = Arc::new(files);
 
     match Api::load() {
         Some(api) => {
@@ -1626,45 +1694,58 @@ fn main() {
         let (jobs, jobs_rx) = std::sync::mpsc::sync_channel::<body::Batch>(8);
         let (recs, recs_rx) = std::sync::mpsc::sync_channel::<Vec<body::Rec>>(64);
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
-        let fmt = Arc::new(body::Format { pcapng: m.pcapng, le: m.le, linktype: m.linktype.unwrap_or(0) });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let count = std::env::var("PVINDEX_WORKERS").ok().and_then(|v| v.parse().ok())
             .unwrap_or((cores / 2).saturating_sub(2)).clamp(1, 6);
         for i in 0..count {
-            let f = File::open(&args[1]).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
-            let (fmt, rx, tx, late, bad) = (fmt.clone(), jobs_rx.clone(), recs.clone(), deferred.clone(), failed.clone());
+            let f = body::Files::new(files.clone());
+            let (rx, tx, late, bad) = (jobs_rx.clone(), recs.clone(), deferred.clone(), failed.clone());
             body_threads.push(std::thread::Builder::new().name(format!("body{i}")).stack_size(8 << 20)
-                .spawn(move || body::worker(f, fmt, rx, tx, late, bad)).expect("스레드를 만들 수 없습니다"));
+                .spawn(move || body::worker(f, rx, tx, late, bad)).expect("스레드를 만들 수 없습니다"));
         }
         body_writing = Some(std::thread::Builder::new().name("bodies".into())
             .spawn(move || body_writer(path, recs_rx)).expect("스레드를 만들 수 없습니다"));
-        Bodies { jobs, recs, batch: Vec::new(), bytes: 0, nulls: Vec::new(), hid: 0, ng: None, late: 0 }
+        Bodies { jobs, recs, batch: Vec::new(), bytes: 0, nulls: Vec::new(), hid: 0, parts: Default::default(), late: 0 }
     });
     let mut ix = Indexer {
         flows: Flows::default(), out: Out { tx, batch: Vec::with_capacity(BATCH), blocked: Duration::ZERO }, made: 0, count: 0, other: 0,
         first_ts: None, last_ts: 0.0, pm_offs: Vec::with_capacity(PMAP_CHUNK), pm_fids: Vec::with_capacity(PMAP_CHUNK),
-        size, reported: Instant::now(), body: bodies,
+        size, reported: Instant::now(), body: bodies, base: 0, names: 0,
     };
 
-    // 파일 읽기도 따로 도는 스레드가 맡는다
-    let (cmd, orders) = std::sync::mpsc::channel();
-    let (blocks, data) = std::sync::mpsc::sync_channel(8);
-    let (spare, spares) = std::sync::mpsc::channel();
-    let raw = File::open(&args[1]).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
-    std::thread::Builder::new().name("reader".into()).spawn(move || reader(f, orders, blocks, spares))
-        .expect("스레드를 만들 수 없습니다");
-    let mut s = Seq { f: raw, cmd, data, spare, gen: 0, eof: true, buf: Vec::new(), lo: 0, hi: 0, at: 0,
-                      starved: Duration::ZERO };
-    if m.pcapng {
-        s.seek(0);
-        scan_pcapng(&mut s, &mut m, &mut ix);
-    } else {
-        s.seek(24);
-        scan_pcap(&mut s, size, &mut m, &mut ix);
+    let (mut starved, mut parts) = (Duration::ZERO, Vec::new());
+    for (piece, m) in files.iter().zip(metas.iter_mut()) {
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut open, 0x0800_0000); // 앞에서 뒤로 읽는다고 알려 준다
+        let f = open.open(&piece.path).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
+        let raw = File::open(&piece.path).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"));
+        // 파일 읽기도 따로 도는 스레드가 맡는다
+        let (cmd, orders) = std::sync::mpsc::channel();
+        let (blocks, data) = std::sync::mpsc::sync_channel(8);
+        let (spare, spares) = std::sync::mpsc::channel();
+        // 이어 읽을 때는 시작할 때의 크기까지만 읽는다(아직 쓰고 있는 파일이면 뒤 파일의 위치와 겹친다)
+        let limit = if joined { piece.size } else { u64::MAX };
+        std::thread::Builder::new().name("reader".into()).spawn(move || reader(f, limit, orders, blocks, spares))
+            .expect("스레드를 만들 수 없습니다");
+        let mut s = Seq { f: raw, cmd, data, spare, gen: 0, eof: true, buf: Vec::new(), lo: 0, hi: 0, at: 0,
+                          starved: Duration::ZERO };
+        ix.start_part(piece.start, m);
+        let before = ix.count;
+        ix.first_ts = None;
+        if m.pcapng {
+            s.seek(0);
+            scan_pcapng(&mut s, m, &mut ix);
+        } else {
+            s.seek(24);
+            scan_pcap(&mut s, piece.size, m, &mut ix);
+        }
+        parts.push(m.json(piece.start, piece.size, ix.count - before, ix.first_ts, ix.last_ts));
+        starved += s.starved; // s를 버리면 읽는 스레드도 끝난다
     }
 
-    let (scanned, starved) = (began.elapsed(), s.starved);
-    drop(s); // 읽는 스레드를 끝낸다
+    let scanned = began.elapsed();
     ix.progress(size, true);
     let mut rest: Vec<Box<Flow>> = ix.flows.drain().map(|(_, fl)| fl).collect();
     rest.sort_unstable_by_key(|fl| fl.id);
@@ -1679,7 +1760,7 @@ fn main() {
         ix.send_pmap();
     }
     ix.out.flush();
-    let Indexer { out, body, count, other, first_ts, last_ts, .. } = ix;
+    let Indexer { out, body, count, other, names, .. } = ix;
     let blocked = out.blocked;
     drop(out); // 보낼 것이 끝났음을 알린다
     let late = body.as_ref().map(|b| b.late);
@@ -1706,21 +1787,6 @@ fn main() {
     }
 
     // 파이썬 쪽이 meta 표에 넣을 값(JSON 한 줄)
-    let endian = |le: bool| if le { "<" } else { ">" };
-    let opt = |v: Option<f64>| v.map_or("null".to_string(), py_float);
-    let mut j = format!("\"format\":\"{}\",\"endian\":\"{}\"", if m.pcapng { "pcapng" } else { "pcap" }, endian(m.le));
-    let linktype = m.linktype.map_or("null".to_string(), |v| v.to_string());
-    if m.pcapng {
-        let ifaces: Vec<String> = m.interfaces.iter().map(|&(l, d)| format!("[{l},{}]", py_float(d))).collect();
-        let starts: Vec<String> = m.section_starts.iter().map(u64::to_string).collect();
-        let sections: Vec<String> = m.sections.iter().map(|&(b, le)| format!("[{b},\"{}\"]", endian(le))).collect();
-        j += &format!(",\"interfaces\":[{}],\"linktype\":{linktype},\"base\":{},\"section_starts\":[{}],\"sections\":[{}]",
-                      ifaces.join(","), m.base, starts.join(","), sections.join(","));
-    } else {
-        j += &format!(",\"div\":{},\"linktype\":{linktype},\"limit\":{}", py_float(m.div), m.limit);
-    }
-    j += &format!(",\"read_to\":{},\"breaks\":{},\"skipped\":{},\"packets\":{},\"other\":{},\"first\":{},\"last\":{}",
-                  m.read_to, m.breaks, m.skipped, count, other, opt(first_ts), opt(first_ts.map(|_| last_ts)));
-    println!("M {{{j}}}");
+    println!("M {{\"parts\":[{}],\"packets\":{count},\"other\":{other},\"names\":{names}}}", parts.join(","));
     std::io::stdout().flush().ok();
 }

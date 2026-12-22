@@ -9,6 +9,9 @@ import _sqlite3
 import array
 import ast
 import bisect
+import codecs
+import email.header
+import hashlib
 import ipaddress
 import json
 import os
@@ -19,9 +22,9 @@ import subprocess
 import sys
 from collections import deque
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_to_bytes
 
-INDEX_VERSION = "4"
+INDEX_VERSION = "5"
 MAX_PACKET = 0x4000000  # 패킷 하나가 이보다 크다고 적혀 있으면 깨진 레코드로 본다
 PMAP_CHUNK = 65536  # 패킷 위치 지도를 이만큼씩 묶어 저장한다
 CHUNK = 4096  # 연결 하나의 패킷 위치를 이만큼 모이면 디스크로 내보낸다
@@ -45,7 +48,55 @@ NATIVE_ERRORS = {"notpcap": "pcap 또는 pcapng 파일이 아닙니다.", "heade
 RE_HOST = re.compile(rb"\r\nhost:[ \t]*([^\r\n]*)", re.I)
 RE_CTYPE = re.compile(rb"\r\ncontent-type:[ \t]*([^\r\n;]*)", re.I)
 RE_CLEN = re.compile(rb"\r\ncontent-length:[ \t]*(\d+)", re.I)
-RE_FNAME = re.compile(rb"\r\ncontent-disposition:[^\r\n]*?filename\*?=(?:UTF-8'')?\"?([^\";\r\n]+)", re.I)
+RE_DISPOSITION = re.compile(rb"\r\ncontent-disposition:[ \t]*([^\r\n]*)", re.I)
+# Content-Disposition의 filename=, filename*= 값. 따옴표 안의 ';'는 값의 일부다
+RE_FILENAME = re.compile(r"""(?:^|[;,\s])\s*(filename\*?)\s*=\s*(?:"((?:[^"\\]|\\.)*)"?|([^;]*))""", re.I)
+NAME_MAX = 300  # 색인에 넣는 파일 이름의 최대 글자 수
+
+
+def header_text(raw):
+    """헤더 값(bytes)을 글자로. UTF-8이 아니면 CP949로 본다(한글 이름을 그대로 보내는 국내 서버가 많다)."""
+    try:
+        return codecs.utf_8_decode(raw, "strict", False)[0]  # False: 패킷 끝에서 잘린 마지막 글자는 버린다
+    except UnicodeDecodeError:
+        return raw.decode("cp949", "replace")
+
+
+def disposition_name(value):
+    """Content-Disposition 값에서 받은 파일 이름을 꺼낸다. 둘 다 있으면 filename*(RFC 5987: 글자셋'언어'%인코딩)을
+    filename보다 먼저 쓴다(filename에는 한글 이름 대신 영문 대체 이름이 들어 있곤 하다)."""
+    plain = star = ""
+    for m in RE_FILENAME.finditer(value):
+        key = m.group(1).lower()
+        name = re.sub(r"\\(.)", r"\1", m.group(2)) if m.group(2) is not None else m.group(3).strip()
+        if key == "filename*" and not star:
+            charset, _, rest = name.partition("'")
+            _, quote_mark, encoded = rest.partition("'")
+            if not quote_mark:  # 글자셋'언어' 없이 쓴 것
+                charset, encoded = "", name
+            try:
+                star = unquote(encoded, encoding=charset, errors="replace") if charset else ""
+            except (LookupError, ValueError):  # 모르는(또는 일부러 이상하게 적은) 글자셋
+                star = ""
+            star = (star or header_text(unquote_to_bytes(encoded))).strip()
+        elif key == "filename" and not plain:
+            if "=?" in name:  # 메일처럼 적은 이름(=?UTF-8?B?...?=)
+                try:
+                    name = str(email.header.make_header(email.header.decode_header(name)))
+                except (LookupError, ValueError, email.header.HeaderParseError):
+                    pass
+            plain = header_text(unquote_to_bytes(name)).strip()
+    # 글자셋에 따라 짝이 안 맞는 글자(서로게이트)가 나올 수 있는데, SQLite와 파일 이름에 쓸 수 없다
+    return (star or plain).encode("utf-8", "replace").decode("utf-8")
+
+
+def file_name(values):
+    """응답의 Content-Disposition 값들(bytes)에서 색인에 넣을 파일 이름을 꺼낸다. 이름이 든 첫 줄을 쓴다."""
+    for value in values:
+        name = disposition_name(header_text(value))
+        if name:
+            return name[:NAME_MAX]
+    return ""
 
 
 def content_length(match):
@@ -288,6 +339,9 @@ def packets(f, meta):
 def read_packet(f, meta, offset):
     """색인에 적힌 위치의 패킷 하나를 (ts, wirelen, linktype, data)로 읽는다."""
     f.seek(offset)
+    if "parts" in meta:  # 이어 연 파일: 이 위치가 든 파일의 형식으로 읽는다
+        meta = meta["parts"][bisect.bisect_right(meta["starts"], offset) - 1]
+        offset -= meta["start"]
     if meta["format"] == "pcap":
         sec, frac, caplen, wirelen = struct.unpack(meta["endian"] + "IIII", f.read(16))
         if caplen > MAX_PACKET:  # 색인을 만든 뒤 파일이 바뀌었을 때 엉뚱한 크기를 읽지 않게 한다
@@ -302,6 +356,106 @@ def read_packet(f, meta, offset):
         raise struct.error("깨진 패킷 레코드")
     linktype, div = meta["interfaces"][iface + first]
     return ((hi << 32) | lo) / div, wirelen, linktype, f.read(caplen)
+
+
+# 장비가 용량이나 시간으로 잘라 준 pcap 여러 개를 하나처럼 연다. 합친 복사본을 만들지 않고, 파일들을 차례로 이어 놓은
+# 것으로 보고 위치를 매긴다(두 번째 파일의 첫 바이트 = 첫 파일의 크기). 파일마다 다른 형식은 meta["parts"]에 적는다.
+
+def file_list(pcap):
+    """pcap 하나(경로) 또는 이어 볼 여러 개(경로 목록)를 목록으로."""
+    return list(pcap) if isinstance(pcap, (list, tuple)) else [pcap]
+
+
+class JoinedFile:
+    """여러 파일을 이어진 하나처럼 읽는다(seek/read만 있는 파일처럼 쓴다). 파일은 처음 읽을 때 연다."""
+
+    def __init__(self, paths, meta, buffering=-1):
+        self.paths, self.starts, self.buffering = paths, meta["starts"], buffering
+        self.sizes = [part["size"] for part in meta["parts"]]
+        self.files, self.pos = {}, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        for f in self.files.values():
+            f.close()
+
+    def seek(self, pos):
+        self.pos = pos
+
+    def read(self, n):
+        out = []
+        while n > 0:
+            i = bisect.bisect_right(self.starts, self.pos) - 1
+            here = self.pos - self.starts[i]
+            f = self.files.get(i)
+            if f is None:
+                f = self.files[i] = open(self.paths[i], "rb", buffering=self.buffering)
+            f.seek(here)
+            data = f.read(max(min(n, self.sizes[i] - here), 0))
+            if not data:
+                break
+            self.pos += len(data)
+            n -= len(data)
+            out.append(data)
+        return out[0] if len(out) == 1 else b"".join(out)
+
+
+def open_capture(pcap, meta, buffering=-1):
+    """색인의 위치로 읽을 수 있게 pcap(하나 또는 이어 연 여러 개)을 연다."""
+    if "parts" in meta:
+        return JoinedFile(file_list(pcap), meta, buffering)
+    return open(pcap, "rb", buffering=buffering)
+
+
+def part_numbers(meta, offsets):
+    """패킷 위치들이 이어 연 파일 가운데 몇 번째(0부터)에 들어 있는지. offsets는 순서대로."""
+    if "parts" not in meta or not offsets:
+        return []
+    first, last = (bisect.bisect_right(meta["starts"], off) - 1 for off in (offsets[0], offsets[-1]))
+    ends = meta["starts"][1:] + [meta["size"]]
+    return [i for i in range(first, last + 1)
+            if (at := bisect.bisect_left(offsets, meta["starts"][i])) < len(offsets) and offsets[at] < ends[i]]
+
+
+def file_stamps(paths):
+    """이어 연 파일들이 그대로인지 알아볼 표시 [[이름, 크기, 고친 시각]]. 같은 폴더의 파일은 이름만 적어 폴더째 옮겨도 된다."""
+    folder, out = Path(paths[0]).parent, []
+    for path in map(Path, paths):
+        stat = path.stat()
+        out.append([path.name if path.parent == folder else str(path), stat.st_size, stat.st_mtime])
+    return out
+
+
+def finish_meta(pcap, metas, packets, other):
+    """색인을 다 만든 뒤 meta를 완성한다. metas: 파일마다의 meta(start·size·packets·first·last 포함)."""
+    paths = file_list(pcap)
+    if len(paths) == 1:
+        meta, stat = metas[0], os.stat(paths[0])
+        for key in ("start", "size", "packets"):
+            meta.pop(key, None)
+        first, last = meta.pop("first"), meta.pop("last")
+        meta.update(version=INDEX_VERSION, size=stat.st_size, mtime=stat.st_mtime, packets=packets, other=other,
+                    first=first, last=last)
+        return meta
+    stamps, seen = file_stamps(paths), [m for m in metas if m["packets"]]
+    size = sum(m["size"] for m in metas)
+    return {"format": "joined", "linktype": next((m["linktype"] for m in seen if m["linktype"] is not None), None),
+            "parts": metas, "starts": [m["start"] for m in metas], "files": stamps,
+            "read_to": size - sum(max(m["size"] - m["read_to"], 0) for m in metas),
+            "breaks": sum(m["breaks"] for m in metas), "skipped": sum(m["skipped"] for m in metas),
+            "version": INDEX_VERSION, "size": size, "mtime": max(s[2] for s in stamps), "packets": packets, "other": other,
+            "first": min((m["first"] for m in seen), default=None), "last": max((m["last"] for m in seen), default=None)}
+
+
+def first_time(path):
+    """첫 패킷의 시각. 패킷이 없으면 None. 이어 열 파일을 시각 순서로 세울 때 쓴다."""
+    with open(path, "rb") as f:
+        meta = read_header(f)
+        for _, ts, _, _, _ in packets(f, meta):
+            return ts
+    return None
 
 
 class WindowReader:
@@ -329,12 +483,14 @@ class WindowReader:
 
 def write_pcap(src, meta, offsets, dst, max_bytes=None):
     """지정한 위치의 패킷만 모아 작은 pcap(나노초 형식)을 쓴다. 다 썼으면 True, 한도에서 멈췄으면 False."""
-    written = 0
-    with open(src, "rb") as f, open(dst, "wb") as out:
-        out.write(struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 262144, meta["linktype"] or 1))
+    written, kind = 0, None
+    with open_capture(src, meta) as f, open(dst, "wb") as out:
         for offset in offsets:
             ts, wirelen, linktype, data = read_packet(f, meta, offset)
-            if linktype != meta["linktype"]:
+            if kind is None:  # pcap에는 링크 종류를 하나만 적을 수 있다: 첫 패킷의 것으로 한다
+                kind = linktype
+                out.write(struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 262144, kind))
+            if linktype != kind:
                 continue
             sec = int(ts)
             out.write(struct.pack("<IIII", sec, int(round((ts - sec) * 1e9)) % 1000000000,
@@ -446,11 +602,14 @@ ID, PROTO, CIP, CPORT, SIP, SPORT, FIRST, LAST, PKTS, BYTES, C2S, S2C, APP, INFO
 
 def body_signature(meta):
     """본문 저장소(<색인>.body)가 어느 색인의 것인지 알아보는 표시."""
+    if "files" in meta:
+        return f"{hashlib.sha1(repr(meta['files']).encode('utf-8', 'surrogatepass')).hexdigest()}:{meta['version']}"
     return f"{meta['size']}:{meta['mtime']}:{meta['version']}"
 
 
 def build_index(pcap, db_path, progress=None, bodies=False, info=None, note=None):
     """pcap을 처음부터 끝까지 한 번 읽어 색인 파일을 만든다. progress(읽은 바이트, 전체, 패킷 수).
+    pcap이 경로 목록이면 그 파일들을 적힌 순서대로 이어진 하나로 보고 읽는다(연결도 파일을 넘어 이어진다).
     러스트 색인기(pvindex)가 옆에 있으면 그것으로 만든다(색인 내용은 같고 훨씬 빠르다). 없거나 실행에 실패하면
     파이썬으로 만든다. 환경변수 PCAP_INDEXER=python이면 항상 파이썬으로 만든다.
     bodies=True면 러스트 색인기가 HTTP 요청·응답의 JSON 본문도 같이 읽어 본문 저장소(<색인>.body)를 만든다
@@ -507,10 +666,19 @@ def _build_native(pcap, db_path, progress, bodies=False, info=None, note=_say):
     env = dict(os.environ)
     if os.name == "nt":  # 색인기는 파이썬에 들어 있는 sqlite3.dll을 불러 쓴다
         env["PVINDEX_SQLITE"] = str(Path(_sqlite3.__file__).with_name("sqlite3.dll"))
+    paths = file_list(pcap)
+    joined = len(paths) > 1  # 여러 개면 경로를 표준 입력으로 한 줄에 하나씩 준다(명령줄은 길이 한도가 있다)
     try:
-        proc = subprocess.Popen([str(NATIVE), str(pcap), str(part)] + ([str(body_part)] if bodies else []),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen([str(NATIVE), "--join" if joined else str(paths[0]), str(part)]
+                                + ([str(body_part)] if bodies else []),
+                                stdin=subprocess.PIPE if joined else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if joined:
+            try:
+                with proc.stdin:
+                    proc.stdin.write("\n".join(map(str, paths)).encode("utf-8", "surrogatepass"))
+            except OSError:  # 이어 읽기를 모르는 옛 색인기 등 바로 끝난 경우: 아래에서 종료 코드로 안다
+                pass
     except OSError as e:
         note(f"러스트 색인기를 실행하지 못해 파이썬으로 색인합니다: {e}")
         return False
@@ -561,9 +729,13 @@ def _build_native(pcap, db_path, progress, bodies=False, info=None, note=_say):
             return _build_native(pcap, db_path, progress, False, info, note)
         note(f"러스트 색인기가 실패해 파이썬으로 색인합니다(느립니다): {reason}")
         return False
-    stat = os.stat(pcap)
-    meta.update(version=INDEX_VERSION, size=stat.st_size, mtime=stat.st_mtime)
+    names = meta.pop("names")
+    meta = finish_meta(paths, meta["parts"], meta["packets"], meta["other"])
     con = sqlite3.connect(part)
+    if names:  # 러스트 색인기는 간단한 파일 이름만 풀고, 나머지는 헤더 값을 그대로("\1" + 16진수) 남겨 둔다
+        rows = con.execute("SELECT id, fname FROM http WHERE fname >= char(1) AND fname < char(2)").fetchall()
+        con.executemany("UPDATE http SET fname = ? WHERE id = ?",
+                        ((file_name(bytes.fromhex(value[1:]).split(b"\n")), hid) for hid, value in rows))
     con.executemany("INSERT INTO meta VALUES(?,?)", ((k, repr(v)) for k, v in meta.items()))
     con.commit()
     con.close()
@@ -606,11 +778,12 @@ def _build_python(pcap, db_path, progress=None):
 
 
 def _fill_python(pcap, con, progress=None):
-    size = os.path.getsize(pcap)
+    paths = file_list(pcap)
+    sizes = [os.path.getsize(path) for path in paths]
+    size, base, metas = sum(sizes), 0, []  # base: 지금 읽는 파일의 시작 위치(이어 연 파일을 하나로 봤을 때)
     con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;" + SCHEMA)
     flows, http_rows, chunk_rows, flow_rows = {}, [], [], []
     count = other = made = 0
-    first_ts = last_ts = None
     # 패킷 위치 → 연결 번호 지도(파일 순서). 본문 글자 검색에서 찾은 위치가 어느 연결인지 알아내는 데 쓴다.
     pm_offs, pm_fids, pm_rows = array.array("Q"), array.array("I"), []
 
@@ -635,103 +808,111 @@ def _fill_python(pcap, con, progress=None):
         chunk_rows.clear()
         http_rows.clear()
 
-    with open(pcap, "rb", buffering=8 << 20) as f:
-        meta = read_header(f)
-        for off, ts, wirelen, linktype, data in packets(f, meta):
-            count += 1
-            if first_ts is None:
-                first_ts = ts
-            last_ts = ts
-            if not count % 50000:
-                if progress:
-                    progress(off, size, count)
-                if not count % 200000:  # 한동안 조용한 연결은 끝난 것으로 보고 메모리에서 내보낸다
-                    for key in [k for k, fl in flows.items() if ts - fl[LAST] > IDLE_SECONDS]:
-                        finish(flows.pop(key))
-                    if len(flows) > MAX_LIVE:  # 그래도 너무 많으면 가장 오래 조용했던 것부터 절반만 남긴다
-                        cut = sorted(fl[LAST] for fl in flows.values())[len(flows) - MAX_LIVE // 2]
-                        for key in [k for k, fl in flows.items() if fl[LAST] < cut]:
+    for path, part_size in zip(paths, sizes):
+        with open(path, "rb", buffering=8 << 20) as f:
+            meta = read_header(f)
+            before, first_ts, last_ts = count, None, None
+            for off, ts, wirelen, linktype, data in packets(f, meta):
+                if off >= part_size and len(paths) > 1:  # 아직 쓰고 있는 파일: 시작할 때의 크기까지만 읽는다
+                    meta["read_to"] = part_size
+                    break
+                off += base
+                count += 1
+                if first_ts is None:
+                    first_ts = ts
+                last_ts = ts
+                if not count % 50000:
+                    if progress:
+                        progress(off, size, count)
+                    if not count % 200000:  # 한동안 조용한 연결은 끝난 것으로 보고 메모리에서 내보낸다
+                        for key in [k for k, fl in flows.items() if ts - fl[LAST] > IDLE_SECONDS]:
                             finish(flows.pop(key))
-                if len(chunk_rows) > 2000 or len(http_rows) > 20000 or len(flow_rows) > 20000:
-                    flush()
-            if len(pm_offs) >= PMAP_CHUNK:
-                pm_rows.append((pm_offs[0], pm_offs.tobytes(), pm_fids.tobytes()))
-                del pm_offs[:], pm_fids[:]
-            pm_offs.append(off)
-            r = dissect(linktype, data)
-            if r is None:
-                other += 1
-                pm_fids.append(0)
-                continue
-            proto, src, dst, sp, dp, flags, seq, ps, pe = r
-            # 양방향이 같은 열쇠가 되도록 주소가 작은 쪽을 앞에 둔다(한 번만 찾으면 된다)
-            key = (proto, src, sp, dst, dp) if src < dst or (src == dst and sp <= dp) else (proto, dst, dp, src, sp)
-            fl = flows.get(key)
-            if fl is None:
-                # 먼저 보낸 쪽을 클라이언트로 본다. SYN+ACK로 시작했거나, 연결 중간부터 잡혀
-                # 잘 알려진 포트가 출발지면 뒤집는다.
-                swap = (flags & 0x12) == 0x12 if proto == 6 and flags & 2 else \
-                    (sp in PORT_APPS and dp not in PORT_APPS) or (sp < 1024 <= dp)
-                a, ap, b, bp = (dst, dp, src, sp) if swap else (src, sp, dst, dp)
-                made += 1
-                fl = flows[key] = [made, proto, a, ap, b, bp, ts, ts, 0, 0, 0, 0,
-                                   PORT_APPS.get(bp) or PORT_APPS.get(ap), None, array.array("Q"), 0, None, 0, -1, -1]
-            pm_fids.append(fl[ID])
-            fl[LAST] = ts
-            fl[PKTS] += 1
-            fl[BYTES] += wirelen
-            offs = fl[OFFS]
-            offs.append(off)
-            if len(offs) >= CHUNK:
-                chunk_rows.append((fl[ID], fl[SEQ], offs.tobytes()))
-                fl[SEQ] += 1
-                del offs[:]
-            if pe <= ps:
-                continue
-            c2s = src == fl[CIP] and sp == fl[CPORT]
-            fl[C2S if c2s else S2C] += pe - ps
-            if proto != 6:
-                continue
-            b0 = data[ps]
-            if b0 in FIRST_BYTES:
-                p = data[ps:pe]
-                if p.startswith(b"HTTP/1."):
-                    if fl[PSEQ] == seq:  # 재전송
-                        continue
-                    fl[PSEQ] = seq
-                    head = p[:p.find(b"\r\n\r\n") + 2 if b"\r\n\r\n" in p else len(p)]
-                    ctype, clen, fname = RE_CTYPE.search(head), RE_CLEN.search(head), RE_FNAME.search(head)
-                    status = int(p[9:12]) if p[9:12].isdigit() else None
-                    pend = fl[PEND]
-                    row = pend.popleft() if pend else [fl[ID], None, ts, "", fl[INFO] or "", "", "", "", None,
-                                                       None, None, None, None, ""]  # 요청이 캡처에 없는 응답
-                    row[9:14] = status, text(ctype.group(1), 200).strip() if ctype else "", \
-                        content_length(clen), ts, \
-                        unquote(text(fname.group(1), 300)).strip() if fname else ""
-                    http_rows.append(row)
-                elif p.startswith(METHODS):
-                    line = p[:p.find(b"\r\n")].split(b" ")
-                    if len(line) != 3 or not line[2].startswith(b"HTTP/") or fl[RSEQ] == seq:
-                        continue
-                    fl[RSEQ] = seq
-                    if not c2s and not fl[NHTTP]:  # 방향 추정이 틀렸으면 바로잡는다
-                        fl[CIP], fl[CPORT], fl[SIP], fl[SPORT] = fl[SIP], fl[SPORT], fl[CIP], fl[CPORT]
-                        fl[C2S], fl[S2C] = fl[S2C], fl[C2S]
-                    head = p[:p.find(b"\r\n\r\n") + 2 if b"\r\n\r\n" in p else len(p)]
-                    host, ctype, clen = RE_HOST.search(head), RE_CTYPE.search(head), RE_CLEN.search(head)
-                    host = text(host.group(1), 255).strip().lower() if host else ""
-                    uri = text(line[1])
-                    fl[NHTTP] += 1
-                    fl[APP] = "HTTP"
-                    fl[INFO] = fl[INFO] or host
-                    if fl[PEND] is None:
-                        fl[PEND] = deque()
-                    fl[PEND].append([fl[ID], fl[NHTTP], ts, text(line[0], 10), host, uri, uri.split("?", 1)[0],
-                                     text(ctype.group(1), 200).strip() if ctype else "",
-                                     content_length(clen), None, None, None, None, ""])
-            elif b0 == 0x16 and fl[INFO] is None and c2s and data[ps + 1:ps + 2] == b"\x03":
-                fl[APP] = "TLS"
-                fl[INFO] = tls_sni(data[ps:pe]) or ""
+                        if len(flows) > MAX_LIVE:  # 그래도 너무 많으면 가장 오래 조용했던 것부터 절반만 남긴다
+                            cut = sorted(fl[LAST] for fl in flows.values())[len(flows) - MAX_LIVE // 2]
+                            for key in [k for k, fl in flows.items() if fl[LAST] < cut]:
+                                finish(flows.pop(key))
+                    if len(chunk_rows) > 2000 or len(http_rows) > 20000 or len(flow_rows) > 20000:
+                        flush()
+                if len(pm_offs) >= PMAP_CHUNK:
+                    pm_rows.append((pm_offs[0], pm_offs.tobytes(), pm_fids.tobytes()))
+                    del pm_offs[:], pm_fids[:]
+                pm_offs.append(off)
+                r = dissect(linktype, data)
+                if r is None:
+                    other += 1
+                    pm_fids.append(0)
+                    continue
+                proto, src, dst, sp, dp, flags, seq, ps, pe = r
+                # 양방향이 같은 열쇠가 되도록 주소가 작은 쪽을 앞에 둔다(한 번만 찾으면 된다)
+                key = (proto, src, sp, dst, dp) if src < dst or (src == dst and sp <= dp) else (proto, dst, dp, src, sp)
+                fl = flows.get(key)
+                if fl is None:
+                    # 먼저 보낸 쪽을 클라이언트로 본다. SYN+ACK로 시작했거나, 연결 중간부터 잡혀
+                    # 잘 알려진 포트가 출발지면 뒤집는다.
+                    swap = (flags & 0x12) == 0x12 if proto == 6 and flags & 2 else \
+                        (sp in PORT_APPS and dp not in PORT_APPS) or (sp < 1024 <= dp)
+                    a, ap, b, bp = (dst, dp, src, sp) if swap else (src, sp, dst, dp)
+                    made += 1
+                    fl = flows[key] = [made, proto, a, ap, b, bp, ts, ts, 0, 0, 0, 0,
+                                       PORT_APPS.get(bp) or PORT_APPS.get(ap), None, array.array("Q"), 0, None, 0, -1, -1]
+                pm_fids.append(fl[ID])
+                fl[LAST] = ts
+                fl[PKTS] += 1
+                fl[BYTES] += wirelen
+                offs = fl[OFFS]
+                offs.append(off)
+                if len(offs) >= CHUNK:
+                    chunk_rows.append((fl[ID], fl[SEQ], offs.tobytes()))
+                    fl[SEQ] += 1
+                    del offs[:]
+                if pe <= ps:
+                    continue
+                c2s = src == fl[CIP] and sp == fl[CPORT]
+                fl[C2S if c2s else S2C] += pe - ps
+                if proto != 6:
+                    continue
+                b0 = data[ps]
+                if b0 in FIRST_BYTES:
+                    p = data[ps:pe]
+                    if p.startswith(b"HTTP/1."):
+                        if fl[PSEQ] == seq:  # 재전송
+                            continue
+                        fl[PSEQ] = seq
+                        head = p[:p.find(b"\r\n\r\n") + 2 if b"\r\n\r\n" in p else len(p)]
+                        ctype, clen = RE_CTYPE.search(head), RE_CLEN.search(head)
+                        status = int(p[9:12]) if p[9:12].isdigit() else None
+                        pend = fl[PEND]
+                        row = pend.popleft() if pend else [fl[ID], None, ts, "", fl[INFO] or "", "", "", "", None,
+                                                           None, None, None, None, ""]  # 요청이 캡처에 없는 응답
+                        row[9:14] = status, text(ctype.group(1), 200).strip() if ctype else "", \
+                            content_length(clen), ts, file_name(RE_DISPOSITION.findall(head))
+                        http_rows.append(row)
+                    elif p.startswith(METHODS):
+                        line = p[:p.find(b"\r\n")].split(b" ")
+                        if len(line) != 3 or not line[2].startswith(b"HTTP/") or fl[RSEQ] == seq:
+                            continue
+                        fl[RSEQ] = seq
+                        if not c2s and not fl[NHTTP]:  # 방향 추정이 틀렸으면 바로잡는다
+                            fl[CIP], fl[CPORT], fl[SIP], fl[SPORT] = fl[SIP], fl[SPORT], fl[CIP], fl[CPORT]
+                            fl[C2S], fl[S2C] = fl[S2C], fl[C2S]
+                        head = p[:p.find(b"\r\n\r\n") + 2 if b"\r\n\r\n" in p else len(p)]
+                        host, ctype, clen = RE_HOST.search(head), RE_CTYPE.search(head), RE_CLEN.search(head)
+                        host = text(host.group(1), 255).strip().lower() if host else ""
+                        uri = text(line[1])
+                        fl[NHTTP] += 1
+                        fl[APP] = "HTTP"
+                        fl[INFO] = fl[INFO] or host
+                        if fl[PEND] is None:
+                            fl[PEND] = deque()
+                        fl[PEND].append([fl[ID], fl[NHTTP], ts, text(line[0], 10), host, uri, uri.split("?", 1)[0],
+                                         text(ctype.group(1), 200).strip() if ctype else "",
+                                         content_length(clen), None, None, None, None, ""])
+                elif b0 == 0x16 and fl[INFO] is None and c2s and data[ps + 1:ps + 2] == b"\x03":
+                    fl[APP] = "TLS"
+                    fl[INFO] = tls_sni(data[ps:pe]) or ""
+        meta.update(start=base, size=part_size, packets=count - before, first=first_ts, last=last_ts)
+        metas.append(meta)
+        base += part_size
 
     if progress:
         progress(size, size, count)
@@ -744,9 +925,7 @@ def _fill_python(pcap, con, progress=None):
     flush()
     con.executescript("CREATE INDEX http_flow ON http(flow); CREATE INDEX http_host ON http(host);"
                       "CREATE INDEX http_ts ON http(ts, id);")
-    stat = os.stat(pcap)
-    meta.update(version=INDEX_VERSION, size=stat.st_size, mtime=stat.st_mtime, packets=count, other=other,
-                first=first_ts, last=last_ts)
+    meta = finish_meta(paths, metas, count, other)
     con.executemany("INSERT INTO meta VALUES(?,?)", ((k, repr(v)) for k, v in meta.items()))
     con.commit()
 
@@ -769,7 +948,10 @@ def load_meta(db_path):
 
 def is_current(db_path, pcap):
     meta = load_meta(db_path) if os.path.exists(db_path) else None
-    stat = os.stat(pcap)
+    paths = file_list(pcap)
+    if len(paths) > 1:
+        return bool(meta and meta.get("version") == INDEX_VERSION and meta.get("files") == file_stamps(paths))
+    stat = os.stat(paths[0])
     return bool(meta and meta.get("version") == INDEX_VERSION and meta.get("size") == stat.st_size
                 and meta.get("mtime") == stat.st_mtime)
 
@@ -798,10 +980,13 @@ def keyword_scan(pcap, meta, con, needles, max_packets, progress=None):
             cache[seq] = (offs, fids)
         return cache[seq]
 
-    head = 16 if meta["format"] == "pcap" else 28  # 레코드 머리말 길이
+    def head(off):  # 레코드 머리말 길이
+        kind = meta["parts"][bisect.bisect_right(meta["starts"], off) - 1] if "parts" in meta else meta
+        return 16 if kind["format"] == "pcap" else 28
+
     block, keep = 32 << 20, max(len(n) for n in needles) - 1
-    size, hits, seen = os.path.getsize(pcap), [], set()
-    with open(pcap, "rb") as f, open(pcap, "rb") as g:
+    size, hits, seen = meta["size"], [], set()
+    with open_capture(pcap, meta) as f, open_capture(pcap, meta) as g:
         base, tail = 0, b""
         while True:
             data = f.read(block)
@@ -826,7 +1011,7 @@ def keyword_scan(pcap, meta, con, needles, max_packets, progress=None):
                     continue
                 ts, _, linktype, pkt = read_packet(g, meta, off)
                 r = dissect(linktype, pkt)
-                rel = pos - off - head
+                rel = pos - off - head(off)
                 if r is None or not (r[7] <= rel and rel + length <= r[8]):
                     continue  # 머리말에서 우연히 맞았거나 다음 패킷에 걸친 경우
                 seen.add(off)

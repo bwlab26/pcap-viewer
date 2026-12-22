@@ -2,6 +2,7 @@
 rem pcap viewer launcher (keep this file ASCII: cmd misreads UTF-8 lines in batch files)
 rem   Double-click: the viewer opens in your browser; pick a file with the open button.
 rem   Drag a pcap file onto this icon: that file opens right away.
+rem   Drag several pcap files: they open joined as one, in time order.
 rem   Closing this window stops the viewer.
 setlocal
 title pcap viewer
@@ -13,7 +14,8 @@ python -c "%NEW%" >nul 2>nul && set "PY=python"
 if not defined PY (py -3 -c "%NEW%" >nul 2>nul && set "PY=py -3")
 rem No Python, or only an older one (it would stop on a syntax error before saying why).
 if not defined PY goto nopython
-%PY% "%~dp0pcap_viewer.py" "%~1"
+rem Pass on every dropped file as it came.
+%PY% "%~dp0pcap_viewer.py" %*
 if errorlevel 1 (
   pause
   exit /b 1

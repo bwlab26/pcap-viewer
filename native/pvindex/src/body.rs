@@ -10,6 +10,7 @@ use crate::{dissect, find, rd32, strip, unquote, Addr, MAX_PACKET};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1115,18 +1116,48 @@ fn body_json(m: &Message) -> Result<Option<String>, Defer> {
 
 // ---------------------------------------------------------------- 패킷 읽기와 이어 붙이기
 
-/// pcapng의 섹션·인터페이스 표(패킷을 다시 읽을 때 바이트 순서와 링크 종류를 알아내는 데 쓴다).
-pub struct Ng {
-    pub starts: Vec<u64>,
-    pub sections: Vec<(usize, bool)>,
-    pub interfaces: Vec<(u32, f64)>,
-    pub le: bool,
-}
-
-pub struct Format {
+/// 파일 하나의 형식과, pcapng면 섹션·인터페이스 표(패킷을 다시 읽을 때 바이트 순서와 링크 종류를 알아내는 데 쓴다).
+pub struct Part {
+    pub start: u64, // 이어 읽을 때 이 파일이 시작하는 위치
     pub pcapng: bool,
     pub le: bool,
     pub linktype: u32,
+    pub starts: Vec<u64>, // 섹션 위치(파일 안에서)
+    pub sections: Vec<(usize, bool)>,
+    pub interfaces: Vec<(u32, f64)>,
+}
+
+pub type Parts = Arc<Vec<Arc<Part>>>;
+
+/// 이어 읽는 파일 하나.
+pub struct Piece {
+    pub path: PathBuf,
+    pub start: u64,
+    pub size: u64,
+}
+
+/// 여러 파일을 이어진 하나처럼 읽는다. 파일은 처음 읽을 때 연다.
+pub struct Files {
+    list: Arc<Vec<Piece>>,
+    open: Vec<Option<File>>,
+}
+
+impl Files {
+    pub fn new(list: Arc<Vec<Piece>>) -> Files {
+        Files { open: list.iter().map(|_| None).collect(), list }
+    }
+
+    /// pos부터 읽는다. 그 위치가 든 파일의 끝까지만 읽는다(패킷은 파일에 걸치지 않는다).
+    fn pread(&mut self, buf: &mut [u8], pos: u64) -> usize {
+        let i = self.list.partition_point(|p| p.start <= pos) - 1;
+        let piece = &self.list[i];
+        let f = self.open[i].get_or_insert_with(|| {
+            File::open(&piece.path).unwrap_or_else(|e| panic!("파일을 열 수 없습니다: {e}"))
+        });
+        let left = if self.list.len() > 1 { (piece.start + piece.size).saturating_sub(pos) } else { u64::MAX };
+        let n = (buf.len() as u64).min(left) as usize;
+        pread(f, &mut buf[..n], pos - piece.start)
+    }
 }
 
 #[cfg(windows)]
@@ -1175,7 +1206,7 @@ impl Win {
     }
 
     /// pos부터 최대 n바이트가 buf의 어디에 있는지(파일 끝이면 짧다).
-    fn read(&mut self, f: &File, pos: u64, n: usize) -> (usize, usize) {
+    fn read(&mut self, f: &mut Files, pos: u64, n: usize) -> (usize, usize) {
         let end = self.start + self.len as u64;
         if pos < self.start || pos + n as u64 > end {
             self.size = if pos >= end && pos - end <= self.size as u64 * 4 { (self.size * 2).min(LARGE) } else { SMALL };
@@ -1183,7 +1214,7 @@ impl Win {
             if self.buf.len() < want {
                 self.buf.resize(want, 0);
             }
-            self.len = pread(f, &mut self.buf[..want], pos);
+            self.len = f.pread(&mut self.buf[..want], pos);
             self.start = pos;
         }
         let rel = (pos - self.start) as usize;
@@ -1192,25 +1223,25 @@ impl Win {
 }
 
 /// pcap_index.read_packet: 색인에 적힌 위치의 패킷을 (링크 종류, 데이터)로 읽는다. 읽을 수 없으면 None.
-fn packet<'w>(win: &'w mut Win, f: &File, fmt: &Format, ng: Option<&Ng>, off: u64) -> Option<(u32, &'w [u8])> {
-    if !fmt.pcapng {
+fn packet<'w>(win: &'w mut Win, f: &mut Files, parts: &[Arc<Part>], off: u64) -> Option<(u32, &'w [u8])> {
+    let part = &parts[parts.partition_point(|p| p.start <= off).checked_sub(1)?];
+    if !part.pcapng {
         let (a, b) = win.read(f, off, 16);
         if b - a < 16 {
             return None;
         }
-        let caplen = rd32(&win.buf[a..b], 8, fmt.le);
+        let caplen = rd32(&win.buf[a..b], 8, part.le);
         if caplen > MAX_PACKET {
             return None;
         }
         let (a, b) = win.read(f, off + 16, caplen as usize);
-        return Some((fmt.linktype, &win.buf[a..b]));
+        return Some((part.linktype, &win.buf[a..b]));
     }
-    let ng = ng?;
-    let (first, le) = if ng.starts.len() > 1 {
-        let i = ng.starts.partition_point(|&s| s <= off);
-        ng.sections[if i == 0 { ng.sections.len() - 1 } else { i - 1 }]
+    let (first, le) = if part.starts.len() > 1 {
+        let i = part.starts.partition_point(|&s| s <= off - part.start);
+        part.sections[if i == 0 { part.sections.len() - 1 } else { i - 1 }]
     } else {
-        (0, ng.le)
+        (0, part.le)
     };
     let (a, b) = win.read(f, off, 28);
     if b - a < 28 {
@@ -1220,7 +1251,7 @@ fn packet<'w>(win: &'w mut Win, f: &File, fmt: &Format, ng: Option<&Ng>, off: u6
     if caplen > MAX_PACKET {
         return None;
     }
-    let linktype = ng.interfaces.get(iface + first)?.0;
+    let linktype = part.interfaces.get(iface + first)?.0;
     let (a, b) = win.read(f, off + 28, caplen as usize);
     Some((linktype, &win.buf[a..b]))
 }
@@ -1242,7 +1273,7 @@ pub struct Job {
 
 pub struct Batch {
     pub jobs: Vec<Job>,
-    pub ng: Option<Arc<Ng>>,
+    pub parts: Parts,
 }
 
 /// (요청 번호, 요청 JSON, 응답 JSON)
@@ -1352,7 +1383,7 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// 연결 묶음을 읽는다. 돌려주는 값: (본문 줄들, 파이썬에게 넘긴 연결 수, 그중 읽다 실패해서 넘긴 연결 수).
-pub fn run(f: &File, fmt: &Format, win: &mut Win, batch: &Batch) -> (Vec<Rec>, u64, u64) {
+pub fn run(f: &mut Files, win: &mut Win, batch: &Batch) -> (Vec<Rec>, u64, u64) {
     let jobs = &batch.jobs;
     if hit(jobs.first(), fault().1) {
         panic!("시험용 실패(묶음)");
@@ -1364,7 +1395,7 @@ pub fn run(f: &File, fmt: &Format, win: &mut Win, batch: &Batch) -> (Vec<Rec>, u
     order.sort_unstable();
     let mut bufs: Vec<Buf> = jobs.iter().map(|_| Buf::default()).collect();
     for (off, i) in order {
-        let Some((linktype, data)) = packet(win, f, fmt, batch.ng.as_deref(), off) else { continue };
+        let Some((linktype, data)) = packet(win, f, &batch.parts, off) else { continue };
         let Some(r) = dissect(linktype, data) else { continue };
         if r.proto != 6 {
             continue;
@@ -1398,13 +1429,13 @@ pub fn run(f: &File, fmt: &Format, win: &mut Win, batch: &Batch) -> (Vec<Rec>, u
 }
 
 /// 본문 읽기 스레드: 연결 묶음을 받아 읽고 결과를 쓰는 쪽에 넘긴다.
-pub fn worker(f: File, fmt: Arc<Format>, jobs: Arc<Mutex<Receiver<Batch>>>, recs: SyncSender<Vec<Rec>>,
+pub fn worker(mut f: Files, jobs: Arc<Mutex<Receiver<Batch>>>, recs: SyncSender<Vec<Rec>>,
               deferred: Arc<AtomicU64>, failed: Arc<AtomicU64>) {
     let mut win = Win::new();
     loop {
         let batch = jobs.lock().unwrap().recv();
         let Ok(batch) = batch else { return };
-        let (out, late, bad) = match guarded(|| run(&f, &fmt, &mut win, &batch)) {
+        let (out, late, bad) = match guarded(|| run(&mut f, &mut win, &batch)) {
             Some(r) => r,
             None => {
                 // 패킷을 다시 읽다 실패했다: 이 묶음의 연결을 모두 파이썬에게 넘기고, 읽던 창은 새로 만든다

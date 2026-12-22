@@ -8,6 +8,7 @@
 사용 예:
     python pcap_viewer.py big.pcap
     python pcap_viewer.py big.pcap --port 9000 --keylog sslkeys.log
+    python pcap_viewer.py cap_001.pcap cap_002.pcap cap_003.pcap   (나뉜 파일을 이어서)
 """
 
 import sys
@@ -64,6 +65,8 @@ HERE = Path(__file__).resolve().parent
 PROFILES = Path.home() / ".pcap-viewer" / "profiles.json"
 LOCKS = PROFILES.parent / "locks"  # 뷰어 여럿이 같은 파일(색인, 설정)을 한쪽씩만 고치게 하는 잠금 파일
 RECENT_MAX = 10          # 빈 화면에 보여줄 최근에 연 pcap 수
+PARTS_MAX = 1000         # 한 번에 이어서 열 수 있는 pcap 수
+PATH_SEP = "|"           # 이어 연 파일들의 경로를 한 글로 적을 때의 구분 글자(윈도우 파일 이름에 쓸 수 없는 글자)
 DEFAULT_PORT = 8765      # 쓰고 있으면 다음 번호를 차례로 시도한다(뷰어를 여러 개 띄울 수 있게)
 DETAIL_MAX = 300 << 20   # 상세 보기에서 한 연결을 해석할 최대 크기
 BIG_FLOW = 20 << 20      # 이보다 큰 연결: 상세 보기는 헤더만, 본문 키 분석은 제외, 파일 추출은 디스크를 거쳐서
@@ -469,30 +472,7 @@ def csv_cell(value):
 
 
 MIME = mimetypes.MimeTypes()  # 윈도우 레지스트리를 읽지 않는 기본 표: PC마다 확장자가 달라지지 않게
-# Content-Disposition의 filename=, filename*= 값. 따옴표 안의 ';'는 값의 일부다
-RE_DISPOSITION = re.compile(r"""(?:^|;)\s*(filename\*?)\s*=\s*(?:"((?:[^"\\]|\\.)*)"?|([^;]*))""", re.I)
 RE_ABSOLUTE = re.compile(r"^[a-z][a-z0-9+.-]*://[^/?#]*", re.I)  # 프록시에 보낸 요청의 'http://호스트' 부분
-
-
-def disposition_name(value):
-    """Content-Disposition에서 받은 파일 이름을 꺼낸다. 둘 다 있으면 filename*(RFC 5987: 글자셋'언어'%인코딩)을
-    filename보다 먼저 쓴다(filename에는 한글 이름 대신 영문 대체 이름이 들어 있곤 하다)."""
-    plain = star = ""
-    for m in RE_DISPOSITION.finditer(value):
-        key = m.group(1).lower()
-        text = re.sub(r"\\(.)", r"\1", m.group(2)) if m.group(2) is not None else m.group(3).strip()
-        if key == "filename*" and not star:
-            charset, _, rest = text.partition("'")
-            _, quote_mark, encoded = rest.partition("'")
-            if not quote_mark:  # 글자셋'언어' 없이 쓴 것
-                charset, encoded = "utf-8", text
-            try:
-                star = unquote(encoded, encoding=charset or "utf-8", errors="replace").strip()
-            except LookupError:  # 모르는 글자셋
-                star = unquote(encoded, errors="replace").strip()
-        elif key == "filename" and not plain:
-            plain = unquote(text).strip()
-    return star or plain
 
 
 def body_name(flow_id, n, side, tx):
@@ -505,7 +485,7 @@ def body_name(flow_id, n, side, tx):
 
     name = ""
     if side == "resp":
-        name = disposition_name(header("content-disposition"))
+        name = pi.disposition_name(header("content-disposition"))
         path = RE_ABSOLUTE.sub("", tx.get("uri", "")).split("?", 1)[0].split("#", 1)[0]
         name = name or unquote(path.rsplit("/", 1)[-1]).strip()
     name = name or ("response" if side == "resp" else "request")
@@ -652,8 +632,13 @@ def update_profiles(change):
         return result
 
 
+def join_paths(files):
+    """이어 연 파일들의 경로를 한 글로(화면과 주고받고 최근 목록에 적는 모양). check_pcaps가 다시 나눈다."""
+    return PATH_SEP.join(map(str, files))
+
+
 def remember_recent(pcap):
-    """연 pcap을 최근 목록 맨 앞에 둔다. 빈 화면에서 다시 고를 수 있게 한다."""
+    """연 pcap(이어 열었으면 join_paths의 글)을 최근 목록 맨 앞에 둔다. 빈 화면에서 다시 고를 수 있게 한다."""
     def change(profiles):
         recent = [p for p in profiles.get("recent", []) if p != str(pcap)]
         profiles["recent"] = [str(pcap)] + recent[:RECENT_MAX - 1]
@@ -664,7 +649,13 @@ def remember_recent(pcap):
 
 
 def recent_files():
-    return [p for p in load_profiles().get("recent", []) if isinstance(p, str) and os.path.isfile(p)]
+    return [p for p in load_profiles().get("recent", [])
+            if isinstance(p, str) and all(os.path.isfile(part) for part in p.split(PATH_SEP))]
+
+
+def recent_folders():
+    """최근에 연 파일들이 있는 폴더(최근 것부터)."""
+    return [Path(p.split(PATH_SEP)[0]).parent for p in recent_files()]
 
 
 def explain_os(e, where=True):
@@ -721,6 +712,39 @@ def check_pcap(text):
     return path
 
 
+def check_pcaps(given):
+    """열 pcap들의 경로를 확인해 목록으로 돌려준다. given은 경로 하나, 경로 목록, 또는 여러 경로를 적은 글(join_paths의 글,
+    탐색기에서 여럿을 골라 '경로로 복사'한 것). 둘 이상이면 첫 패킷의 시각 순서로 세운다(같은 파일은 한 번만)."""
+    if isinstance(given, (list, tuple)):
+        texts = [str(p) for p in given]
+    else:
+        given = str(given or "")
+        quoted = re.findall(r'"([^"]+)"', given)
+        texts = quoted if len(quoted) > 1 else re.split(r"[|\r\n]+", given.strip().strip("|"))
+    if len(texts) > PARTS_MAX:
+        raise ValueError(f"한 번에 {PARTS_MAX:,}개까지 이어서 열 수 있습니다(고른 파일 {len(texts):,}개).")
+    files, seen = [], set()
+    for text in texts:
+        try:
+            path = check_pcap(text)
+        except ValueError as e:
+            name = re.split(r"[\\/]", text.strip().strip('"'))[-1]
+            raise ValueError(f"{e}  ({name})" if len(texts) > 1 and name not in str(e) else str(e))
+        key = os.path.normcase(str(path))
+        if key not in seen:
+            seen.add(key)
+            files.append(path)
+    if len(files) > 1:
+        def when(path):
+            try:
+                ts = pi.first_time(path)
+            except (OSError, ValueError):
+                ts = None
+            return ts is None, ts or 0, path.name.lower()  # 패킷이 없는 파일은 맨 뒤
+        files.sort(key=when)
+    return files
+
+
 DROP_SECONDS = 3.0   # 끌어다 놓은 파일의 원래 자리를 찾는 데 쓰는 시간
 DROP_DEPTH = 8       # 그때 내려가 보는 폴더 깊이
 DROP_SPARE = 200 << 20  # 복사본을 만든 뒤에도 남겨 둘 디스크 공간
@@ -742,10 +766,10 @@ def same_head(path, head):
         return False
 
 
-def find_dropped(name, size, mtime, near=(), head=b""):
+def find_dropped(name, size, mtime, near=(), head=b"", seconds=None):
     """브라우저 창에 끌어다 놓은 파일의 원래 자리를 찾는다. 브라우저는 파일의 위치를 알려 주지 않고 이름·크기·고친
     시각만 알려 주므로, 셋이 모두 같고 앞부분(head)도 같은 파일을 찾는다. near(지금·최근에 연 pcap의 폴더), 복사본 폴더,
-    바탕 화면·다운로드·문서, 드라이브 순으로 얕은 폴더부터 DROP_SECONDS초만 본다. 못 찾으면 None."""
+    바탕 화면·다운로드·문서, 드라이브 순으로 얕은 폴더부터 seconds초(기본 DROP_SECONDS)만 본다. 못 찾으면 None."""
     want = name.lower()
     home = Path.home()
     roots = [str(p) for p in near] + [str(drop_folder())]
@@ -754,7 +778,7 @@ def find_dropped(name, size, mtime, near=(), head=b""):
         roots += [f"{c}:\\" for c in "CDEFGHIJKLMNOPQRSTUVWXYZAB" if os.path.exists(f"{c}:\\")]
     else:
         roots += ["/mnt", "/media", "/tmp", "/"]
-    deadline, seen, queue = time.monotonic() + DROP_SECONDS, set(), deque((r, 0) for r in roots)
+    deadline, seen, queue = time.monotonic() + (DROP_SECONDS if seconds is None else seconds), set(), deque((r, 0) for r in roots)
     while queue and time.monotonic() < deadline:
         folder, depth = queue.popleft()
         key = os.path.normcase(os.path.abspath(folder))
@@ -814,9 +838,9 @@ from tkinter import filedialog
 root = tkinter.Tk()
 root.withdraw()
 root.attributes("-topmost", True)  # 브라우저 창 뒤에 숨지 않게
-path = filedialog.askopenfilename(parent=root, title="pcap 열기", initialdir=sys.argv[1] or None,
-                                  filetypes=[("캡처 파일", "*.pcap *.pcapng *.cap"), ("모든 파일", "*.*")])
-print(json.dumps(path if isinstance(path, str) else ""))
+paths = filedialog.askopenfilenames(parent=root, title="pcap 열기 (나뉜 파일은 여러 개를 함께 고르세요)", initialdir=sys.argv[1] or None,
+                                    filetypes=[("캡처 파일", "*.pcap *.pcapng *.cap"), ("모든 파일", "*.*")])
+print(json.dumps([paths] if isinstance(paths, str) and paths else list(paths or [])))
 """
 PICK_LOCK = threading.Lock()
 
@@ -828,7 +852,7 @@ def picker_available():
 
 
 def pick_file(initial):
-    """파일 열기 창을 띄워 고른 경로를 돌려준다. 취소하면 ""."""
+    """파일 열기 창을 띄워 고른 경로를 돌려준다(여럿이면 join_paths의 글). 취소하면 ""."""
     if not picker_available():
         raise ValueError("이 파이썬에는 파일 열기 창(tkinter)이 없습니다. 경로를 칸에 붙여 넣어 여세요.")
     if not PICK_LOCK.acquire(blocking=False):
@@ -843,7 +867,7 @@ def pick_file(initial):
     if done.returncode or not lines:
         reason = (done.stderr.strip().splitlines() or ["알 수 없는 이유"])[-1]
         raise ValueError(f"파일 열기 창을 띄우지 못했습니다: {reason}")
-    return json.loads(lines[-1])
+    return join_paths(json.loads(lines[-1]))
 
 
 def tz_label(ts):
@@ -927,10 +951,17 @@ class CsvParts:
 # ---------------------------------------------------------------- 뷰어 본체
 
 class Viewer:
-    def __init__(self, pcap, db, tshark, keylog):
-        self.pcap, self.db, self.tshark, self.keylog = pcap, db, tshark, keylog
+    def __init__(self, files, db, tshark, keylog):
+        self.files, self.pcap = files, files[0]  # 이어 연 파일들(보통 하나)과 그 첫 파일(폴더·이름의 기준)
+        self.source = files if len(files) > 1 else files[0]  # 색인기와 패킷 읽기에 넘기는 모양
+        self.more = len(files) - 1
+        self.path = join_paths(files)
+        self.name = self.pcap.name + (f" 외 {self.more:,}개" if self.more else "")
+        self.stem = self.pcap.stem + (f"+{self.more}" if self.more else "")  # 저장하는 파일·폴더 이름의 앞부분
+        self.db, self.tshark, self.keylog = db, tshark, keylog
         self.body_db = Path(str(db) + ".body")  # 읽어 둔 요청·응답 JSON 본문
-        self.status = {"state": "indexing", "read": 0, "size": pcap.stat().st_size, "packets": 0, "error": ""}
+        self.status = {"state": "indexing", "read": 0, "size": sum(p.stat().st_size for p in files), "packets": 0,
+                       "error": ""}
         self.meta = None
         self.lock = threading.Lock()   # tshark는 한 번에 하나만 돌린다
         self.cache = (None, None)      # (연결 번호, 그 연결의 HTTP 거래 목록)
@@ -949,7 +980,7 @@ class Viewer:
         self.head_done = False         # 헤더 저장소를 다 채웠는지(헤더 열·조건을 처음 쓸 때 채운다)
         self.closed = False            # 화면에서 다른 pcap을 열어 이 뷰어는 더 쓰지 않는다
         self.broken = False            # 색인 파일이 없어졌거나 깨진 것을 봤다: 이 pcap을 다시 열면 색인을 새로 만든다
-        self.beside = can_write(pcap.parent)  # pcap 옆에 쓸 수 있는지(못 쓰면 색인·결과를 다른 곳에 둔다)
+        self.beside = can_write(self.pcap.parent)  # pcap 옆에 쓸 수 있는지(못 쓰면 색인·결과를 다른 곳에 둔다)
         self.regex_ok = set()          # 이 pcap의 데이터에서 시간 안에 끝난다고 확인한 정규식 조건
         self.regex_bad = {}            # 시간 안에 안 끝난 조건 → 안내 글(같은 것을 다시 넣으면 바로 알린다)
         self.tmp = new_tmp()
@@ -957,9 +988,10 @@ class Viewer:
     def explain(self, e):
         """오류를 화면에 보여줄 글로 바꾼다. 따로 풀어 쓸 것이 없으면 None."""
         if isinstance(e, OSError):
-            if not self.pcap.is_file():
+            gone = next((p for p in self.files if not p.is_file()), None)
+            if gone:
                 return ("pcap 파일을 찾을 수 없습니다. 옮기거나 지우지 않았는지, 드라이브(USB·네트워크)가 빠지지 않았는지 "
-                        f"확인하세요: {self.pcap}")
+                        f"확인하세요: {gone}")
             return explain_os(e)
         if isinstance(e, sqlite3.Error):
             text = str(e).lower()
@@ -998,12 +1030,12 @@ class Viewer:
             # 깨진다. 한쪽이 다 만들 때까지 다른 쪽은 기다렸다가, 그 색인이 맞으면 다시 만들지 않고 쓴다.
             with file_lock(index_lock_name(self.db), waiting):
                 self.status.pop("wait", None)
-                if force or not pi.is_current(self.db, self.pcap):
+                if force or not pi.is_current(self.db, self.source):
                     def progress(read, size, packets):
                         self.check_open()
                         self.status.update(read=read, size=size, packets=packets)
                     began = time.time()
-                    engine = pi.build_index(self.pcap, self.db, progress, bodies=self.eager_bodies, info=built)
+                    engine = pi.build_index(self.source, self.db, progress, bodies=self.eager_bodies, info=built)
                     # 어느 색인기로 얼마나 걸렸는지 남긴다(러스트 색인기와 파이썬 색인기를 견줘 볼 수 있게)
                     took = time.time() - began
                     self.status.update(indexer=engine, index_seconds=round(took, 1), index_bodies=bool(built.get("bodies")))
@@ -1125,7 +1157,7 @@ class Viewer:
                 def progress(read, size):
                     self.status["search"] = {"read": read, "size": size, "keyword": text}
                 progress(0, self.meta["size"])
-                hits, truncated = pi.keyword_scan(self.pcap, self.meta, con, needles_for(text), KEYWORD_MAX, progress)
+                hits, truncated = pi.keyword_scan(self.source, self.meta, con, needles_for(text), KEYWORD_MAX, progress)
                 clients, https = {}, {}
                 flow_ids = sorted({h[0] for h in hits})
                 for i in range(0, len(flow_ids), 500):
@@ -1299,11 +1331,14 @@ class Viewer:
         flows, http = self.counts[:2]
         m = self.meta
         warnings = []
-        if m.get("breaks"):
-            warnings.append(f"파일 중간이 {m['breaks']:,}곳 깨져 있어 {m['skipped']:,}바이트를 건너뛰고 읽었습니다.")
-        if m.get("read_to", m["size"]) < m["size"]:
-            warnings.append(f"파일 끝 {m['size'] - m['read_to']:,}바이트는 읽지 못했습니다(잘렸거나 깨진 파일). "
-                            "그 앞까지의 내용만 보입니다.")
+        for name, part in zip([p.name for p in self.files], m["parts"]) if "parts" in m else [("", m)]:
+            who = f"{name}: " if name else ""
+            if part.get("breaks"):
+                warnings.append(f"{who}파일 중간이 {part['breaks']:,}곳 깨져 있어 {part['skipped']:,}바이트를 건너뛰고 읽었습니다.")
+            if part.get("read_to", part["size"]) < part["size"]:
+                warnings.append(f"{who}파일 끝 {part['size'] - part['read_to']:,}바이트는 읽지 못했습니다(잘렸거나 깨진 파일). "
+                                "그 앞까지의 내용만 보입니다.")
+        warnings += self.part_warnings()
         if not m["packets"]:
             warnings.append("패킷이 하나도 없는 파일입니다.")
         elif not flows:  # 목록이 왜 비었는지 알려 준다
@@ -1318,11 +1353,35 @@ class Viewer:
         if not self.beside:
             warnings.append(f"pcap이 있는 폴더에 쓸 수 없어 색인은 {self.db.parent} 에, "
                             f"CSV·추출 파일은 {self.default_folder()} 에 둡니다.")
-        return {"file": self.pcap.name, "size": m["size"], "packets": m["packets"], "other": m["other"],
+        parts = [{"name": path.name, "first": part["first"], "last": part["last"]}
+                 for path, part in zip(self.files, m.get("parts", []))]
+        return {"file": self.name, "parts": parts, "size": m["size"], "packets": m["packets"], "other": m["other"],
                 "first": m["first"], "last": m["last"], "flows": flows, "http": http,
                 "tshark": bool(self.tshark), "keylog": bool(self.keylog), "tz": tz_label(m["first"]),
                 "warnings": warnings,
                 "export_folder": str(self.default_folder())}
+
+    def part_warnings(self):
+        """이어 연 파일들에서 결과를 잘못 읽을 수 있는 것을 알린다."""
+        out, end, late, blind = [], None, [], []
+        for path, part in zip(self.files, self.meta.get("parts", [])):
+            if not part["packets"]:
+                continue
+            if end is not None and part["first"] < end - 1:  # 1초쯤은 파일을 바꾸는 사이에 순서가 섞일 수 있다
+                late.append(path.name)
+            end = max(end or part["last"], part["last"])
+            if part["linktype"] not in LINK_OK:
+                blind.append(path.name)
+
+        def names(items):
+            return ", ".join(items[:3]) + (f" 외 {len(items) - 3:,}개" if len(items) > 3 else "")
+
+        if late:
+            out.append(f"앞 파일과 시간이 겹치는 파일이 있습니다({names(late)}). 같은 통신을 두 번 잡은 파일이면 패킷 수와 요청 건수가 "
+                       "부풀고, 요청과 응답이 다른 파일에 나뉘어 있으면 짝이 어긋날 수 있습니다.")
+        if blind and self.counts[0]:
+            out.append(f"링크 종류를 읽지 못해 내용이 빠진 파일이 있습니다({names(blind)}).")
+        return out
 
     def host_rows(self, q):
         """IP별 요약: 연결 수, 크기, 상대 IP 수, 상대 포트 수. side=s면 목적지 기준."""
@@ -1607,7 +1666,7 @@ class Viewer:
     def default_folder(self):
         """CSV·추출 파일을 둘 폴더. pcap 옆에 쓸 수 없으면(읽기 전용 폴더·매체) 사용자 폴더 아래에 둔다."""
         parent = self.pcap.parent if self.beside else Path.home() / "pcap-viewer-export"
-        return parent / f"{self.pcap.stem}_export"
+        return parent / f"{self.stem}_export"
 
     def out_folder(self, opts, sub=""):
         text = str(opts.get("folder") or "").strip().strip('"').strip()
@@ -1728,7 +1787,7 @@ class Viewer:
                     if pool:
                         pool.shutdown(wait=False, cancel_futures=True)
                         pool = None
-                    records = worker(self.pcap, self.meta, batch)
+                    records = worker(self.source, self.meta, batch)
                 store(records, skipped, count)
 
         try:
@@ -1757,12 +1816,12 @@ class Viewer:
                 count = sum(r[4] for r in part)
                 if pool:
                     try:
-                        waiting.append((pool.submit(worker, self.pcap, self.meta, batch), batch, skipped, count))
+                        waiting.append((pool.submit(worker, self.source, self.meta, batch), batch, skipped, count))
                     except Exception:
                         pool = None
                 if not pool and not (waiting and waiting[-1][1] is batch):
                     collect(True)
-                    store(worker(self.pcap, self.meta, batch), skipped, count)
+                    store(worker(self.source, self.meta, batch), skipped, count)
                 collect(False)
             collect(True)
         finally:
@@ -1908,7 +1967,7 @@ class Viewer:
                   "h.resp_len" + "".join(f", {e}" for e in p["exprs"]))
         folder = self.out_folder(opts)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        stem = f"{px.safe_name(str(opts.get('prefix') or '').strip() or self.pcap.stem)}_{stamp}"
+        stem = f"{px.safe_name(str(opts.get('prefix') or '').strip() or self.stem)}_{stamp}"
         zone = tz_label(self.meta["first"])
         parts = CsvParts(folder, stem, [f"time ({zone})"] + EXPORT_COLUMNS[1:] + p["cols"],
                          int(opts.get("split_rows") or 0), int(float(opts.get("split_mb") or 0) * 1e6))
@@ -2009,7 +2068,7 @@ class Viewer:
             writer = csv.writer(out)
             writer.writerow(["saved_as", "size", "sha256", f"time ({tz_label(self.meta['first'])})", "client_ip", "client_port",
                              "server_ip", "server_port", "host", "url", "content_type", "note"])
-            with open(self.pcap, "rb") as f:
+            with pi.open_capture(self.source, self.meta) as f:
                 i = 0
                 while i < len(rows):
                     j = i
@@ -2093,7 +2152,7 @@ class Viewer:
         with tempfile.NamedTemporaryFile(dir=self.tmp, suffix=".pcap", delete=False) as tmp:
             small = Path(tmp.name)
         try:
-            complete = pi.write_pcap(self.pcap, self.meta, offsets, small, DETAIL_MAX)
+            complete = pi.write_pcap(self.source, self.meta, offsets, small, DETAIL_MAX)
             for tx in px.http_transactions(self.tshark, small, self.keylog, bodies):
                 yield tx, complete
         finally:
@@ -2108,7 +2167,7 @@ class Viewer:
             offsets = pi.flow_offsets(con, flow["id"])
         finally:
             con.close()
-        with open(self.pcap, "rb") as f:
+        with pi.open_capture(self.source, self.meta) as f:
             args = (f, self.meta, offsets, flow["cip"], flow["cport"])
             if flow["bytes"] > BIG_FLOW:  # 헤더만 보여주므로 앞쪽 패킷만 읽는다
                 streams = ph.tcp_streams(f, self.meta, offsets[:BIG_HEAD_PACKETS], flow["cip"], flow["cport"])
@@ -2155,7 +2214,7 @@ class Viewer:
         """연결의 본문을 주고받은 순서대로 이어 붙인 미리보기(와이어샤크의 '스트림 따라가기'와 비슷)."""
         segments, total, truncated = [], 0, False
         offsets = pi.flow_offsets(con, flow["id"])
-        with open(self.pcap, "rb") as f:
+        with pi.open_capture(self.source, self.meta) as f:
             for i, offset in enumerate(offsets):
                 if i >= PREVIEW_PACKETS or total >= PREVIEW_BYTES:
                     truncated = True
@@ -2175,7 +2234,8 @@ class Viewer:
             raw = seg.pop("raw")
             seg["len"] = len(raw)
             seg["text"] = "".join(chr(b) if 32 <= b < 127 or b in (9, 10, 13) else "\u00b7" for b in raw)
-        return {"segments": segments, "truncated": truncated}
+        return {"segments": segments, "truncated": truncated,
+                "files": [self.files[i].name for i in pi.part_numbers(self.meta, offsets)]}  # 이어 열었을 때 어느 파일의 것인지
 
     @staticmethod
     def body_view(body):
@@ -2323,7 +2383,7 @@ class Viewer:
             con.close()
         with tempfile.NamedTemporaryFile(dir=self.tmp, suffix=".pcap", delete=False) as tmp:
             path = Path(tmp.name)
-        pi.write_pcap(self.pcap, self.meta, offsets, path)
+        pi.write_pcap(self.source, self.meta, offsets, path)
         return path
 
 
@@ -2346,22 +2406,22 @@ class Opener:
         self.lock = threading.Lock()
         self.viewers = []  # 지금까지 만든 뷰어(끝낼 때 임시 폴더를 지운다)
 
-    def open(self, pcap, index=None, force=False):
+    def open(self, files, index=None, force=False):
         with self.lock:
             old = Handler.viewer
-            if old and old.pcap == pcap and old.broken:  # 보던 중에 색인이 없어지거나 깨졌다: 새로 만든다
+            if old and old.files == files and old.broken:  # 보던 중에 색인이 없어지거나 깨졌다: 새로 만든다
                 force = True
-            if old and old.pcap == pcap and old.status["state"] in ("indexing", "ready") and not force:
+            if old and old.files == files and old.status["state"] in ("indexing", "ready") and not force:
                 return old  # 이미 열려 있거나 색인을 만드는 중
-            viewer = Viewer(pcap, index_path(pcap, index), self.tshark, self.keylog)
+            viewer = Viewer(files, index_path(files, index), self.tshark, self.keylog)
             viewer.eager_bodies = self.eager_bodies
             if old:
                 old.close()
             self.viewers.append(viewer)
             Handler.viewer = viewer
         threading.Thread(target=viewer.index, args=(force,), daemon=True).start()
-        remember_recent(pcap)
-        print(f"pcap: {pcap}\n색인 파일: {viewer.db}", flush=True)
+        remember_recent(viewer.path)
+        print("".join(f"pcap: {p}\n" for p in files) + f"색인 파일: {viewer.db}", flush=True)
         return viewer
 
 
@@ -2456,7 +2516,7 @@ class Handler(BaseHTTPRequestHandler):
             if v is None:  # 파일 없이 띄웠다: 화면에서 고른다
                 return self.send_json({"state": "empty", "recent": recent_files(), "picker": picker_available()})
             status = dict(v.status)
-            status.update(job=v.job, path=str(v.pcap), picker=picker_available())
+            status.update(job=v.job, path=v.path, picker=picker_available())
             if status["state"] == "ready":
                 status["summary"] = v.summary()
             return self.send_json(status)
@@ -2484,7 +2544,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
                 self.send_header("Content-Length", str(path.stat().st_size))
                 self.send_header("X-Content-Type-Options", "nosniff")
-                name = quote(f"{v.pcap.stem}_flow{q['id']}.pcap")
+                name = quote(f"{v.stem}_flow{q['id']}.pcap")
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{name}")
                 self.end_headers()
                 with path.open("rb") as f:
@@ -2496,7 +2556,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def upload(self):
         """끌어다 놓은 pcap의 내용을 받아 복사본 폴더에 두고 연다(원래 자리를 찾지 못했을 때만 쓴다).
-        주소: /api/upload?name=이름&mtime=고친 시각, 본문: 파일 내용."""
+        주소: /api/upload?name=이름&mtime=고친 시각, 본문: 파일 내용. &keep=1이면 열지 않고 경로만 돌려준다
+        (여러 개를 놓았을 때: 화면이 다 받은 뒤 /api/load로 함께 연다)."""
         self.close_connection = True  # 중간에 그만두면 남은 본문이 다음 요청으로 읽히지 않게
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         size = int(self.headers.get("Content-Length") or 0)
@@ -2532,8 +2593,45 @@ class Handler(BaseHTTPRequestHandler):
             pi._discard(part)
             pi._discard(target)
             raise
-        self.opener.open(pcap)
+        if q.get("keep"):
+            return self.send_json({"path": str(pcap)})
+        self.opener.open([pcap])
         self.send_json({"loaded": str(pcap), "copied": True})
+
+    def drop(self, opts):
+        """창에 끌어다 놓은 파일: 원래 자리를 모두 찾으면 그대로 연다(여러 개면 이어서). 못 찾은 것이 있으면 열지 않고
+        paths(찾은 경로, 못 찾은 것은 "")를 돌려준다. 화면이 못 찾은 것만 복사본으로 보낸 뒤 다시 연다."""
+        items = opts["files"] if isinstance(opts.get("files"), list) else [opts]
+        if len(items) > PARTS_MAX:
+            raise ValueError(f"한 번에 {PARTS_MAX:,}개까지 이어서 열 수 있습니다(놓은 파일 {len(items):,}개).")
+        wanted = []
+        for item in items:
+            name, size = str(item.get("name") or ""), int(item.get("size") or 0)
+            if not name or size <= 0:
+                raise ValueError("빈 파일이거나 폴더입니다. pcap 파일을 끌어다 놓으세요." + (f"  ({name})" if name else ""))
+            head = bytes.fromhex(str(item.get("head") or ""))[:4096]
+            try:
+                check_head(head)
+            except ValueError as e:
+                raise ValueError(f"{e}  ({name})")
+            wanted.append((name, size, float(item.get("mtime") or 0), head))
+        near = ([self.viewer.pcap.parent] if self.viewer else []) + recent_folders()
+        paths, until = [], time.monotonic() + DROP_SECONDS * 2
+        for name, size, mtime, head in wanted:
+            # 하나를 찾으면 나머지는 대개 같은 폴더에 있다. 못 찾는 것이 여럿이어도 오래 기다리게 하지 않는다
+            missed = "" in paths
+            path = find_dropped(name, size, mtime, near, head,
+                                min(DROP_SECONDS, max(until - time.monotonic(), 0.05)) if missed else None)
+            paths.append(path or "")
+            if path and len(wanted) > 1:
+                near.insert(0, Path(path).parent)
+        if all(paths):
+            files = check_pcaps(paths)
+            self.opener.open(files)
+            return {"loaded": join_paths(files)}
+        folder = drop_folder()
+        base = folder if folder.exists() else folder.parent
+        return {"loaded": "", "paths": paths, "folder": str(folder), "free": shutil.disk_usage(base).free - DROP_SPARE}
 
     def post(self):
         v = self.viewer
@@ -2548,38 +2646,21 @@ class Handler(BaseHTTPRequestHandler):
         opts = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4 << 20)) or b"{}")
         if not isinstance(opts, dict):
             raise ValueError("형식이 잘못됐습니다.")
-        if self.path == "/api/drop":  # 창에 끌어다 놓은 파일: 원래 자리를 찾으면 그대로 연다
-            name, size = str(opts.get("name") or ""), int(opts.get("size") or 0)
-            if not name or size <= 0:
-                return self.send_json({"error": "빈 파일이거나 폴더입니다. pcap 파일을 끌어다 놓으세요."}, 400)
+        if self.path == "/api/drop":
             try:
-                head = bytes.fromhex(str(opts.get("head") or ""))[:4096]
-                check_head(head)
-            except ValueError as e:
-                return self.send_json({"error": f"{e}  ({name})"}, 400)
-            near = [Path(p).parent for p in ([str(v.pcap)] if v else []) + recent_files()]
-            found = find_dropped(name, size, float(opts.get("mtime") or 0), near, head)
-            if found:
-                try:
-                    pcap = check_pcap(found)
-                except ValueError as e:
-                    return self.send_json({"error": str(e)}, 400)
-                self.opener.open(pcap)
-                return self.send_json({"loaded": str(pcap)})
-            folder = drop_folder()
-            base = folder if folder.exists() else folder.parent
-            return self.send_json({"loaded": "", "folder": str(folder), "free": shutil.disk_usage(base).free - DROP_SPARE})
+                return self.send_json(self.drop(opts))
+            except ValueError as e:  # 이유만 짧게 보여준다
+                return self.send_json({"error": str(e)}, 400)
         if self.path in ("/api/pick", "/api/load"):
             try:
                 if self.path == "/api/pick":  # 파일 열기 창(고를 때까지 기다린다). 지금 pcap이나 최근 pcap의 폴더에서 연다
-                    recent = recent_files()
-                    near = v.pcap if v else Path(recent[0]) if recent else None
-                    return self.send_json({"path": pick_file(str(near.parent) if near else "")})
-                pcap = check_pcap(opts.get("path"))  # 다른 pcap 열기
+                    near = [v.pcap.parent] if v else recent_folders()
+                    return self.send_json({"path": pick_file(str(near[0]) if near else "")})
+                files = check_pcaps(opts.get("path"))  # 다른 pcap 열기
             except ValueError as e:  # 이유만 짧게 보여준다
                 return self.send_json({"error": str(e)}, 400)
-            self.opener.open(pcap)
-            return self.send_json({"loaded": str(pcap)})
+            self.opener.open(files)
+            return self.send_json({"loaded": join_paths(files)})
         if v is None:
             return self.send_json({"error": "pcap 파일을 먼저 여세요."}, 409)
         if v.status["state"] != "ready":
@@ -2615,22 +2696,34 @@ def find_tshark(user_path):
     return None
 
 
-def index_path(pcap, user_path):
+def index_path(files, user_path):
     """색인 파일 위치. pcap 옆에 쓸 수 없으면(읽기 전용 폴더·매체) 임시 폴더에 둔다.
-    임시 폴더에서는 다른 폴더의 같은 이름 pcap과 겹치지 않게 이름에 경로의 지문을 넣는다."""
+    임시 폴더에서는 다른 폴더의 같은 이름 pcap과 겹치지 않게 이름에 경로의 지문을 넣는다.
+    여러 개를 이어 열면 첫 파일 옆에 두고, 다른 묶음과 겹치지 않게 이름에 묶음의 지문을 넣는다."""
     if user_path:
         return Path(user_path)
+
+    def mark(paths):
+        text = PATH_SEP.join(os.path.normcase(str(p)) for p in paths)
+        return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+
+    pcap = files[0]
     if can_write(pcap.parent):
-        return pcap.with_name(pcap.name + ".pvidx")
-    mark = hashlib.sha1(os.path.normcase(str(pcap)).encode("utf-8", "surrogatepass")).hexdigest()[:10]
+        if len(files) == 1:
+            return pcap.with_name(pcap.name + ".pvidx")
+        # 같은 폴더의 파일은 이름만 보아, 폴더째 옮겨도 만들어 둔 색인을 다시 쓴다
+        return pcap.with_name(f"{pcap.name}+{len(files) - 1}."
+                              f"{mark(p.name if p.parent == pcap.parent else p for p in files)}.pvidx")
     folder = Path(tempfile.gettempdir()) / "pcap-viewer-index"
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / f"{pcap.name}.{mark}.pvidx"
+    more = f"+{len(files) - 1}" if len(files) > 1 else ""
+    return folder / f"{pcap.name}{more}.{mark(files)}.pvidx"
 
 
 def main():
     ap = argparse.ArgumentParser(description="대용량 pcap을 연결 목록 → 상세 보기 2단계로 보는 로컬 뷰어")
-    ap.add_argument("pcap", nargs="?", help="열 pcap/pcapng 파일. 주지 않으면 화면의 'pcap 열기'로 고른다")
+    ap.add_argument("pcap", nargs="*", help="열 pcap/pcapng 파일. 나뉜 파일은 여러 개를 주면 하나로 이어서 연다. "
+                    "주지 않으면 화면의 'pcap 열기'로 고른다")
     ap.add_argument("--port", type=int,
                     help=f"뷰어 포트 (기본: {DEFAULT_PORT}. 다른 뷰어가 쓰고 있으면 다음 번호를 쓴다)")
     ap.add_argument("--keylog", help="HTTPS 복호화용 TLS key log 파일 (상세 보기에 적용)")
@@ -2646,7 +2739,8 @@ def main():
     if args.python_index:
         os.environ["PCAP_INDEXER"] = "python"
     try:
-        pcap = check_pcap(args.pcap) if args.pcap else None
+        given = [p for p in args.pcap if p.strip()]
+        files = check_pcaps(given[0] if len(given) == 1 else given) if given else None
     except ValueError as e:
         sys.exit(str(e))
     tshark = find_tshark(args.tshark)
@@ -2674,8 +2768,8 @@ def main():
         import ctypes
         ctypes.windll.kernel32.SetConsoleTitleW(f"pcap 뷰어 {url} - 이 창을 닫으면 뷰어가 꺼집니다")
     threading.Thread(target=clean_old_tmp, daemon=True).start()
-    if pcap:
-        opener.open(pcap, args.index, args.reindex)
+    if files:
+        opener.open(files, args.index, args.reindex)
     if not args.no_browser:
         webbrowser.open(url)
     try:

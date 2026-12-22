@@ -29,7 +29,7 @@ def read_flows(pcap, meta, flows):
     연결마다 (요청, 응답) 쌍 목록을 돌려주고, 읽다 문제가 난 연결은 None."""
     order = sorted((offset, i) for i, flow in enumerate(flows) for offset in flow[2])
     packets = [[] for _ in flows]
-    with open(pcap, "rb", buffering=0) as raw:
+    with pi.open_capture(pcap, meta, 0) as raw:
         reader = pi.WindowReader(raw)
         for offset, i in order:
             try:
@@ -174,7 +174,7 @@ def parse_messages(stream, is_request, methods=(), spans=False):
                 raw = stream[body_start:]
             pos = size
         messages.append({"start": start, "parts": parts,
-                         "headers": [line.decode("utf-8", "replace") + "\r\n" for line in lines[1:]],
+                         "headers": [pi.header_text(line) + "\r\n" for line in lines[1:]],
                          "hmap": hmap, "span": span,
                          "body": None if span else _decode(raw, hmap.get("content-encoding", "")),
                          "raw_size": span[1] - span[0] if span else len(raw), "complete": complete})

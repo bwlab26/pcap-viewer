@@ -238,11 +238,11 @@ tbody tr.sel { background: var(--accent-soft); }
   #split { display: none; }
   #detail { position: fixed; inset: 0; width: 100%; max-width: none; min-width: 0; z-index: 5; border: 0; }
 }
-#detail .top { display: flex; gap: 6px 8px; align-items: center; position: sticky; top: 0; z-index: 3;
+#detail .top { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; position: sticky; top: 0; z-index: 3;
   background: var(--panel); padding: 8px 0; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
 #detail .top .close { font-weight: 600; }
 #detail .top button { white-space: nowrap; }
-#detail h2 { font-size: 14px; margin: 0; flex: 1; min-width: 0; font-family: var(--mono); word-break: break-all; }
+#detail h2 { font-size: 14px; margin: 0; flex: 1 1 auto; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 #detail h3 { font-size: 13px; margin: 18px 0 6px; color: var(--muted); font-weight: 600; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; font-size: 13px; }
 .facts dt { color: var(--muted); } .facts dd { margin: 0; font-family: var(--mono); word-break: break-all; }
@@ -372,7 +372,8 @@ tbody tr:hover td.keycol { background: var(--hover); }
   </form>
   <div id="startMsg" class="muted"></div>
   <div id="recentBox" hidden><h3>최근에 연 파일</h3><ul id="recent"></ul></div>
-  <p class="muted hint">pcap 파일을 <b>이 창에 끌어다 놓아도</b> 열립니다. 탐색기에서 <b>pcap_viewer.bat</b> 아이콘 위로 끌어다 놓아도 됩니다.</p>
+  <p class="muted hint">pcap 파일을 <b>이 창에 끌어다 놓아도</b> 열립니다. 탐색기에서 <b>pcap_viewer.bat</b> 아이콘 위로 끌어다 놓아도 됩니다.<br>
+    나뉘어 저장된 pcap은 <b>여러 개를 함께</b> 고르거나 끌어다 놓으면 시간 순서대로 이어서 하나로 엽니다.</p>
 </div>
 
 <div id="progress">
@@ -1019,6 +1020,12 @@ const post = (path, body) => api(path, { method: "POST", headers: { "Content-Typ
 // 목록 요청. 조건이 길면(값 수백 개를 고른 열 필터, IP 수천 개를 붙여 넣은 검색식) 주소에 다 담지 못하므로 본문에 실어 보낸다
 const apiList = (path, params) => { const text = String(params); return text.length < 6000 ? api(`${path}?${text}`) : post(path, Object.fromEntries(params)); };
 
+// 경로에서 이름과 폴더. 여러 파일을 이어 열었으면 경로가 '|'로 이어져 있다
+function pathName(path) {
+  const all = path.split("|"), cut = Math.max(all[0].lastIndexOf("\\"), all[0].lastIndexOf("/"));
+  return { name: all[0].slice(cut + 1) + (all.length > 1 ? ` 외 ${num(all.length - 1)}개` : ""), dir: all[0].slice(0, cut + 1), list: all.join("\n") };
+}
+
 // ---------------------------------------------------------------- 색인 진행
 async function poll() {
   let s;
@@ -1027,8 +1034,9 @@ async function poll() {
   openState.path = s.path;
   openState.picker = s.picker;
   $("openBtn").hidden = false;
-  $("title").textContent = s.path.split(/[\\/]/).pop();
-  $("title").title = s.path;
+  const opened = pathName(s.path);
+  $("title").textContent = opened.name;
+  $("title").title = opened.list;
   if (s.state === "indexing") {
     const pct = s.size ? s.read / s.size * 100 : 0;
     $("progBar").style.width = pct.toFixed(1) + "%";
@@ -1063,7 +1071,9 @@ async function poll() {
   $("app").hidden = false;
   $("app").style.display = "flex";
   $("title").classList.add("pickable");
-  $("title").title = s.path + "\n누르면 최근에 연 파일";
+  const parts = m.parts || [];  // 이어 연 파일들: 어느 파일이 어느 시간인지 보여준다
+  $("title").title = (parts.length ? parts.slice(0, 40).map(p => `${p.name}   ${p.first == null ? "패킷 없음" : `${fmtTime(p.first)} ~ ${fmtTime(p.last)}`}`).join("\n")
+    + (parts.length > 40 ? `\n… 외 ${num(parts.length - 40)}개` : "") : s.path) + "\n누르면 최근에 연 파일";
   const tab = restoreView(s.path);
   if (!tab && m.http) carryCols();
   setTab(tab || (m.http ? "http" : "flows"));
@@ -2034,6 +2044,8 @@ async function openDetail(flowId, focusId, tr, stay) {  // stay: 방향키로 �
   const facts = [["프로토콜", f.app], ["시작", fmtTime(f.first)], ["끝", fmtTime(f.last)],
     ["패킷 / 크기", `${num(f.pkts)}개 / ${fmtBytes(f.bytes)}`],
     ["본문", `보냄 ${fmtBytes(f.c2s)}, 받음 ${fmtBytes(f.s2c)}`], ["Host / 도메인", f.info || "-"]];
+  const from = d.preview.files || [];  // 이어 열었을 때: 이 연결이 들어 있는 파일
+  if (from.length) facts.push(["파일", from.slice(0, 5).join(", ") + (from.length > 5 ? ` 외 ${num(from.length - 5)}개` : "")]);
   const follow = el("button", { type: "button", textContent: "스트림 따라가기", title: "이 연결의 요청·응답을 주고받은 순서대로 한 화면에 이어서 봅니다" });
   follow.onclick = () => openStream(f.id, focusId);
   box.replaceChildren(top(`${f.cip}:${f.cport} → ${f.sip}:${f.sport}`, ...(d.http.length ? [follow] : []), save),
@@ -2544,9 +2556,8 @@ function showStart(s) {
   if (!s.picker) openMsg("이 파이썬에는 파일 열기 창이 없습니다. 파일 경로를 붙여 넣어 여세요.", false);
   $("recentBox").hidden = !s.recent.length;
   $("recent").replaceChildren(...s.recent.map(path => {
-    const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
-    const b = el("button", { type: "button", title: path }, el("b", { textContent: path.slice(cut + 1) }),
-      el("span", { className: "dir", textContent: path.slice(0, cut + 1) }));
+    const p = pathName(path);
+    const b = el("button", { type: "button", title: p.list }, el("b", { textContent: p.name }), el("span", { className: "dir", textContent: p.dir }));
     b.onclick = () => loadPcap(path);
     return el("li", {}, b);
   }));
@@ -2592,8 +2603,8 @@ $("title").onclick = async e => {  // 파일 이름을 누르면 최근에 연 �
   try { files = (await api("/api/recent")).recent.filter(p => p !== openState.path); } catch (err) { return toast(err.message); }
   const items = [el("div", { className: "head", textContent: files.length ? "최근에 연 파일" : "최근에 연 다른 파일이 없습니다" })];
   for (const path of files) {
-    const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
-    const d = el("div", { title: path }, el("b", { textContent: path.slice(cut + 1) }), el("span", { className: "muted", textContent: "   " + path.slice(0, cut) }));
+    const p = pathName(path);
+    const d = el("div", { title: p.list }, el("b", { textContent: p.name }), el("span", { className: "muted", textContent: "   " + p.dir }));
     d.onclick = async () => { $("cmenu").hidden = true; if (await canLeave()) loadPcap(path); };
     items.push(d);
   }
@@ -2612,9 +2623,9 @@ function dropBox(text, pct) {  // 화면 가운데 안내. text가 없으면 닫
   $("dropBar").hidden = pct == null;
   if (pct != null) $("dropBar").firstElementChild.style.width = pct.toFixed(1) + "%";
 }
-const sendFile = (file, progress) => new Promise((done, fail) => {
+const sendFile = (file, keep, progress) => new Promise((done, fail) => {
   const x = new XMLHttpRequest();
-  x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}&mtime=${file.lastModified / 1000}`);
+  x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}&mtime=${file.lastModified / 1000}${keep ? "&keep=1" : ""}`);
   x.setRequestHeader("Content-Type", "application/octet-stream");
   x.upload.onprogress = e => { if (e.lengthComputable) progress(e.loaded / e.total * 100); };
   x.onload = () => {
@@ -2625,21 +2636,36 @@ const sendFile = (file, progress) => new Promise((done, fail) => {
   x.onerror = () => fail(new Error("파일을 보내다가 끊겼습니다. 다시 끌어다 놓거나 'pcap 열기…'로 고르세요."));
   x.send(file);
 });
-async function openDropped(file) {
+async function openDropped(files) {  // 여러 개를 놓으면 이어서 하나로 연다
   if (openState.busy) return;
   if (!await canLeave()) return dropBox("");
   openState.busy = true;
   try {
-    dropBox(`${file.name} 여는 중…`);
-    let head;
-    try { head = [...new Uint8Array(await file.slice(0, 64).arrayBuffer())].map(b => b.toString(16).padStart(2, "0")).join(""); }
-    catch (e) { throw new Error("읽을 수 없습니다. 폴더가 아니라 pcap 파일을 끌어다 놓으세요."); }
-    const d = await post("/api/drop", { name: file.name, size: file.size, mtime: file.lastModified / 1000, head });
-    if (!d.loaded) {  // 원래 자리를 못 찾았다
-      if (d.free < file.size) throw new Error(`이 파일의 원래 위치를 찾지 못했고, 복사본(${fmtBytes(file.size)})을 만들 디스크 공간도 모자랍니다. 'pcap 열기…'로 골라 여세요.`);
-      if (file.size > BIG_DROP && !confirm(`이 파일의 원래 위치를 찾지 못했습니다(브라우저는 끌어다 놓은 파일의 위치를 알려 주지 않습니다).\n\n`
-        + `복사본(${fmtBytes(file.size)})을 ${d.folder} 에 만들어 열까요?\n복사 없이 열려면 '취소'를 누르고 'pcap 열기…'로 고르세요.`)) return dropBox("");
-      await sendFile(file, pct => dropBox(`${file.name} 복사하는 중… ${pct.toFixed(0)}%  (${d.folder})`, pct));
+    const many = files.length > 1;
+    dropBox(many ? `파일 ${num(files.length)}개를 이어서 여는 중…` : `${files[0].name} 여는 중…`);
+    const items = [];
+    for (const file of files) {
+      let head;
+      try { head = [...new Uint8Array(await file.slice(0, 64).arrayBuffer())].map(b => b.toString(16).padStart(2, "0")).join(""); }
+      catch (e) { throw new Error(`읽을 수 없습니다. 폴더가 아니라 pcap 파일을 끌어다 놓으세요.${many ? `  (${file.name})` : ""}`); }
+      items.push({ name: file.name, size: file.size, mtime: file.lastModified / 1000, head });
+    }
+    const d = await post("/api/drop", { files: items });
+    if (!d.loaded) {  // 원래 자리를 못 찾은 파일이 있다
+      const lost = files.filter((f, i) => !d.paths[i]), size = lost.reduce((a, f) => a + f.size, 0);
+      const what = many ? `파일 ${num(files.length)}개 중 ${num(lost.length)}개` : "이 파일";
+      if (d.free < size) throw new Error(`${what}의 원래 위치를 찾지 못했고, 복사본(${fmtBytes(size)})을 만들 디스크 공간도 모자랍니다. 'pcap 열기…'로 골라 여세요.`);
+      if (size > BIG_DROP && !confirm(`${what}의 원래 위치를 찾지 못했습니다(브라우저는 끌어다 놓은 파일의 위치를 알려 주지 않습니다).\n\n`
+        + `복사본(${fmtBytes(size)})을 ${d.folder} 에 만들어 열까요?\n복사 없이 열려면 '취소'를 누르고 'pcap 열기…'로 고르세요.`)) return dropBox("");
+      let n = 0;
+      for (const [i, file] of files.entries()) {
+        if (d.paths[i]) continue;
+        n++;
+        const step = lost.length > 1 ? ` (${n}/${lost.length})` : "";
+        const sent = await sendFile(file, many, pct => dropBox(`${file.name} 복사하는 중${step}… ${pct.toFixed(0)}%  (${d.folder})`, pct));
+        if (many) d.paths[i] = sent.path;
+      }
+      if (many) await post("/api/load", { path: d.paths });
     }
     location.reload();  // 새 pcap: 화면을 처음 상태로
   } catch (e) {
@@ -2651,15 +2677,15 @@ async function openDropped(file) {
 }
 const BIG_DROP = 300 << 20;  // 이보다 큰 파일은 복사본을 만들기 전에 묻는다
 let dragDepth = 0;
-window.addEventListener("dragenter", e => { if (draggingFiles(e) && !openState.busy) { dragDepth++; dropBox("여기에 놓으면 이 pcap을 엽니다"); } });
+window.addEventListener("dragenter", e => { if (draggingFiles(e) && !openState.busy) { dragDepth++; dropBox("여기에 놓으면 pcap을 엽니다 (여러 개면 이어서 하나로)"); } });
 window.addEventListener("dragleave", e => { if (draggingFiles(e) && !openState.busy && --dragDepth <= 0) { dragDepth = 0; dropBox(""); } });
 window.addEventListener("dragover", e => { if (draggingFiles(e)) e.preventDefault(); });
 window.addEventListener("drop", e => {
   if (!draggingFiles(e)) return;
   e.preventDefault();
   dragDepth = 0;
-  const f = e.dataTransfer.files[0];
-  if (f) openDropped(f); else dropBox("");
+  const files = [...e.dataTransfer.files];
+  if (files.length) openDropped(files); else dropBox("");
 });
 // 다른 창(탭)에서 다른 pcap을 열었으면, 이 창으로 돌아올 때 새로 고친다(목록과 서버의 pcap이 어긋나지 않게)
 window.addEventListener("focus", async () => {
