@@ -198,6 +198,7 @@ def open_index(db, body_db, results=()):
         con.create_function("in_net", 2, in_net, deterministic=True)
         con.create_function("regexp", 2, regexp, deterministic=True)
         con.create_function("uparam", 2, uparam, deterministic=True)
+        con.create_function("wide", 2, pq.wide_text, deterministic=True)
         con.create_function("kwhit", 3, lambda sid, level, key: key in results[sid][0][level][results[sid][1]])
     except BaseException:  # 깨진 색인: 닫지 않으면 파일을 잡고 있어, 색인을 새로 만들어도 바꿔 넣지 못한다
         con.close()

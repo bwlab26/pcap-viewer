@@ -666,11 +666,41 @@ const el = (tag, props = {}, ...kids) => {
   node.append(...kids);
   return node;
 };
+// 브라우저의 숫자는 16자리쯤부터 끝자리가 뭉개진다(주문번호·회원번호). JSON을 읽고 쓸 때 그런 정수만 BigInt로 다뤄 적힌 그대로 둔다
+const BIG = "\ue000";
+const isNum = v => typeof v === "number" || typeof v === "bigint";
+const compareNum = (a, b) => a < b ? -1 : a > b ? 1 : 0;  // 둘이 섞이면 뺄 수 없다
+function fromJson(text) {
+  if (!/\d{16}/.test(text)) return JSON.parse(text);
+  const token = /"|-?\d[\d.eE+\-]*/g, out = [];
+  let m, last = 0;
+  while (m = token.exec(text)) {
+    if (m[0] === '"') {  // 글자 값은 통째로 건너뛴다
+      let end = m.index, back;
+      do {
+        end = text.indexOf('"', end + 1);
+        for (back = end; text[back - 1] === "\\"; back--);
+      } while (end > 0 && (end - back) % 2);
+      if (end < 0) break;
+      token.lastIndex = end + 1;
+    } else if (m[0].length > 15 && /^-?[1-9]\d+$/.test(m[0]) && !Number.isSafeInteger(Number(m[0]))) {
+      out.push(text.slice(last, m.index), `"${BIG}${m[0]}"`);
+      last = token.lastIndex;
+    }
+  }
+  if (!last) return JSON.parse(text);
+  return JSON.parse(out.join("") + text.slice(last), (k, v) => typeof v === "string" && v[0] === BIG && /^-?\d+$/.test(v.slice(1)) ? BigInt(v.slice(1)) : v);
+}
+function toJson(value, keys, space) {  // JSON.stringify와 같은 차례로 받는다(keys는 쓰지 않는다)
+  let big = false;
+  const text = JSON.stringify(value, (k, v) => typeof v === "bigint" ? (big = true, BIG + v) : v, space);
+  return big ? text.replace(/"\ue000(-?\d+)"/g, "$1") : text;
+}
 const LOST = "뷰어 프로그램(검은 창)과 연결이 끊겼습니다. 그 창을 닫았다면 pcap_viewer.bat을 다시 실행하세요.";
 const api = async (path, opts) => {
   let res, data;
   try { res = await fetch(path, opts); } catch (e) { throw new Error(LOST); }  // 브라우저 원문(Failed to fetch) 대신
-  try { data = await res.json(); } catch (e) {
+  try { data = fromJson(await res.text()); } catch (e) {
     throw new Error(res.ok ? "서버 응답을 읽지 못했습니다. 다시 해 보세요." : `서버 오류(${res.status})`);
   }
   if (!res.ok) throw new Error(data.error || `서버 오류(${res.status})`);
@@ -756,16 +786,16 @@ const state = { tab: "flows", sort: { flows: ["first", "asc"], http: ["ts", "asc
   filters: { flows: {}, http: {}, files: {}, alerts: {} },  // 열 필터: 탭 -> 열 -> { values, contains, min, max }
   folder: "", autoRead: "", watching: false };
 const AUTO_READ = 20000;      // 안 읽은 본문이 이보다 적으면 묻지 않고 읽는다
-const cellText = v => v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+const cellText = v => v == null ? "" : typeof v === "object" ? toJson(v) : String(v);
 // 열 배치(순서, 숨김, 너비)는 탭마다 브라우저에 기억해 둔다
 let layout = {};
-try { layout = JSON.parse(localStorage.getItem("pcapviewer.layout") || "{}"); } catch (e) { /* 처음 상태로 */ }
+try { layout = fromJson(localStorage.getItem("pcapviewer.layout") || "{}"); } catch (e) { /* 처음 상태로 */ }
 for (const [tab, ids] of Object.entries(DEFAULT_HIDDEN)) {  // 전에 저장한 배치에는 새로 생긴 '처음엔 숨김' 열이 없다: 숨김으로 넣는다
   const l = layout[tab];
   if (l && l.v !== 2) { l.hidden = [...new Set([...(l.hidden || []), ...ids])]; l.v = 2; }
 }
 const lay = (tab = state.tab) => layout[tab] || (layout[tab] = { order: [], hidden: [...(DEFAULT_HIDDEN[tab] || [])], width: {}, v: 2 });
-const saveLayout = () => { try { localStorage.setItem("pcapviewer.layout", JSON.stringify(layout)); } catch (e) { /* 저장 못 해도 동작 */ } };
+const saveLayout = () => { try { localStorage.setItem("pcapviewer.layout", toJson(layout)); } catch (e) { /* 저장 못 해도 동작 */ } };
 const colId = c => c[4] || c[0];
 // 추가한 열의 이름을 서버가 쓰는 꼴로: 앞머리는 소문자, 헤더 이름은 모두 소문자
 const ADDABLE = /^(req|resp|reqheader|respheader|param)\../i;
@@ -1004,10 +1034,10 @@ const EXAMPLES = [
   ["bytes > 10mb && !tls", "큰 연결"],
   ["dns || udp.port == 53", "프로토콜"],
 ];
-const recent = () => { try { return JSON.parse(localStorage.getItem("pcapviewer.recent") || "[]"); } catch (e) { return []; } };
+const recent = () => { try { return fromJson(localStorage.getItem("pcapviewer.recent") || "[]"); } catch (e) { return []; } };
 function saveRecent(q) {
   if (!q || q.length > 300) return;  // 붙여 넣은 긴 목록은 최근 검색식에 넣지 않는다
-  try { localStorage.setItem("pcapviewer.recent", JSON.stringify([q, ...recent().filter(x => x !== q)].slice(0, 8))); } catch (e) { /* 저장 못 해도 동작 */ }
+  try { localStorage.setItem("pcapviewer.recent", toJson([q, ...recent().filter(x => x !== q)].slice(0, 8))); } catch (e) { /* 저장 못 해도 동작 */ }
 }
 const QFIELDS = [
   ["출발지 IP", "ip.src == "], ["목적지 IP", "ip.dst == "], ["출발지 또는 목적지 IP", "ip.addr == "],
@@ -1062,16 +1092,16 @@ function toast(text, undo, label = "되돌리기") {
 }
 // 열을 빼거나 숨기기 전의 상태를 담아 두고, 부르면 그때로 돌아가는 함수를 돌려준다
 function undoPoint() {
-  const tab = state.tab, old = JSON.stringify({ cols: state.cols, explode: state.explode, filters: state.filters, sort: state.sort, lay: lay() });
+  const tab = state.tab, old = toJson({ cols: state.cols, explode: state.explode, filters: state.filters, sort: state.sort, lay: lay() });
   return () => {
-    const s = JSON.parse(old);
+    const s = fromJson(old);
     state.cols = s.cols; state.explode = s.explode; state.filters = s.filters; state.sort = s.sort;
     layout[tab] = s.lay;
     saveLayout();
     reload(true);
   };
 }
-const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: toJson(body) });
 // 목록 요청. 조건이 길면(값 수백 개를 고른 열 필터, IP 수천 개를 붙여 넣은 검색식) 주소에 다 담지 못하므로 본문에 실어 보낸다
 const apiList = (path, params) => { const text = String(params); return text.length < 6000 ? api(`${path}?${text}`) : post(path, Object.fromEntries(params)); };
 
@@ -1177,7 +1207,7 @@ function query(limit = 200) {
   if (state.tab === "http" && state.cols.includes(sort)) sort = "c" + state.cols.indexOf(sort);  // 추가한 열은 순번으로 알린다
   const p = new URLSearchParams({ sort, dir, offset: state.offset, limit });
   for (const [key, value] of Object.entries(filterOpts())) {
-    if (Array.isArray(value)) { if (value.length) p.set(key, JSON.stringify(value)); }
+    if (Array.isArray(value)) { if (value.length) p.set(key, toJson(value)); }
     else if (value) p.set(key, value);
   }
   return p;
@@ -1307,7 +1337,7 @@ function cellMenu(e, col, r) {
   if (!field) return;
   e.preventDefault();
   let value = rawOf(col, r);
-  if (value != null && typeof value === "object") value = JSON.stringify(value);
+  if (value != null && typeof value === "object") value = toJson(value);
   const menu = $("cmenu"), items = [el("div", { className: "head", textContent: `${colLabel(col)} = 검색식 항목 ${field}` })];
   const add = (text, fn) => { const d = el("div", { textContent: text, title: text }); d.onclick = () => { menu.hidden = true; fn(); }; items.push(d); };
   const shown = v => typeof v === "string" && !field.startsWith("ip.") ? `"${v.length > 40 ? v.slice(0, 40) + "…" : v}"` : v;
@@ -1316,7 +1346,7 @@ function cellMenu(e, col, r) {
   } else {
     add(`이 값만 보기:  ${field} == ${shown(value)}`, () => addCond(field, value, "=="));
     add(`이 값 빼고 보기:  ${field} != ${shown(value)}`, () => addCond(field, value, "!="));
-    if (typeof value === "number" && !["srcport", "dstport"].includes(field)) {
+    if (isNum(value) && !["srcport", "dstport"].includes(field)) {
       add(`이 값 이상:  ${field} >= ${value}`, () => addCond(field, value, ">="));
       add(`이 값 이하:  ${field} <= ${value}`, () => addCond(field, value, "<="));
     }
@@ -1346,7 +1376,7 @@ function insertField(text) {
   $("qsug").hidden = true;
 }
 // 보던 조건(탭, 검색식, 기간, 열 필터, 정렬, 본문 키 열). 새로 고침해도 그대로 돌아오게 이 브라우저 탭에 기억해 둔다
-const savedCols = () => { try { return JSON.parse(localStorage.getItem("pcapviewer.cols") || "[]"); } catch (e) { return []; } };
+const savedCols = () => { try { return fromJson(localStorage.getItem("pcapviewer.cols") || "[]"); } catch (e) { return []; } };
 function carryCols() {  // 처음 보는 pcap: 지난번 pcap에서 쓰던 열을 붙여 준다(배열을 행으로 푸는 것은 파일마다 달라 이어 쓰지 않는다)
   const cols = savedCols();
   if (!Array.isArray(cols)) return;
@@ -1355,15 +1385,15 @@ function carryCols() {  // 처음 보는 pcap: 지난번 pcap에서 쓰던 열�
 }
 function saveView() {
   try {
-    if (!state.explode && state.tab === "http") localStorage.setItem("pcapviewer.cols", JSON.stringify(state.cols));
-    sessionStorage.setItem("pcapviewer.view", JSON.stringify({ path: openState.path, tab: state.tab, sort: state.sort,
+    if (!state.explode && state.tab === "http") localStorage.setItem("pcapviewer.cols", toJson(state.cols));
+    sessionStorage.setItem("pcapviewer.view", toJson({ path: openState.path, tab: state.tab, sort: state.sort,
       cols: state.cols, explode: state.explode, filters: state.filters, query: $("fQuery").value, kw: $("fKw").value,
       kwside: $("fKwSide").value, from: $("fFrom").value, to: $("fTo").value, web: $("fWeb").checked, side: $("fSide").value }));
   } catch (e) { /* 기억하지 못해도 동작 */ }
 }
 function restoreView(path) {  // 같은 pcap을 보던 중이었으면 그 조건으로 되돌리고 탭 이름을 돌려준다
   let v;
-  try { v = JSON.parse(sessionStorage.getItem("pcapviewer.view") || "null"); } catch (e) { return null; }
+  try { v = fromJson(sessionStorage.getItem("pcapviewer.view") || "null"); } catch (e) { return null; }
   if (!v || v.path !== path || !["flows", "http", "alerts", "files", "hosts"].includes(v.tab)) return null;
   try {
     for (const tab of Object.keys(state.sort)) if (Array.isArray(v.sort && v.sort[tab])) state.sort[tab] = v.sort[tab];
@@ -1497,9 +1527,9 @@ const NAV_MAX = 50, TAB_NAMES = { flows: "연결", http: "HTTP 요청", alerts: 
 const nav = { list: [], at: -1, to: null, marked: false };  // list: { n: 번호, key: 조건, view: 되살릴 값, place: 보던 자리 }
 function navKey() {
   const { cols, explode, ...rest } = filterOpts();
-  return JSON.stringify([state.tab, rest]);
+  return toJson([state.tab, rest]);
 }
-const navView = () => JSON.parse(JSON.stringify({ tab: state.tab, sort: state.sort[state.tab], cols: state.cols, explode: state.explode,
+const navView = () => fromJson(toJson({ tab: state.tab, sort: state.sort[state.tab], cols: state.cols, explode: state.explode,
   filters: state.filters, query: $("fQuery").value, kw: $("fKw").value, kwside: $("fKwSide").value, from: $("fFrom").value,
   to: $("fTo").value, web: $("fWeb").checked, side: $("fSide").value, cat: state.alertCat, sev: $("aSev").value }));
 function navMark() {  // 떠나기 전에 보던 자리(불러온 줄 수, 스크롤, 연 상세, 펼친 줄, 체크한 파일)를 적는다
@@ -1536,11 +1566,11 @@ function navDraw() {
   const prev = nav.list[nav.at - 1];
   $("backBtn").disabled = !prev;
   $("backBtn").title = prev ? `직전 화면(${TAB_NAMES[prev.view.tab]}${prev.view.query ? ": " + prev.view.query.slice(0, 80) : ""})으로 돌아갑니다\nAlt+←, 브라우저나 마우스의 뒤로 단추도 됩니다. 다시 앞으로는 Alt+→` : "돌아갈 화면이 없습니다";
-  try { sessionStorage.setItem("pcapviewer.nav", JSON.stringify({ path: openState.path, list: nav.list })); } catch (e) { /* 새로 고치면 잊는다 */ }
+  try { sessionStorage.setItem("pcapviewer.nav", toJson({ path: openState.path, list: nav.list })); } catch (e) { /* 새로 고치면 잊는다 */ }
 }
 function navLoad(path) {  // 새로 고침한 뒤에도 뒤로 갈 수 있게 이어 쓴다
   try {
-    const old = JSON.parse(sessionStorage.getItem("pcapviewer.nav") || "null"), at = old && old.path === path ? old.list.findIndex(e => e.n === (history.state || {}).pcapnav) : -1;
+    const old = fromJson(sessionStorage.getItem("pcapviewer.nav") || "null"), at = old && old.path === path ? old.list.findIndex(e => e.n === (history.state || {}).pcapnav) : -1;
     if (at >= 0) { nav.list = old.list; nav.at = at; }
   } catch (e) { /* 처음부터 */ }
 }
@@ -1548,9 +1578,9 @@ function navGo(at) {
   const { view: v, place } = nav.list[at];
   navMark();
   nav.at = at;
-  if (JSON.stringify(v.cols) === JSON.stringify(state.cols)) state.explode = v.explode;  // 추가한 열은 지금 것을 그대로 쓴다
+  if (toJson(v.cols) === toJson(state.cols)) state.explode = v.explode;  // 추가한 열은 지금 것을 그대로 쓴다
   state.sort[v.tab] = ADDABLE.test(v.sort[0]) && !state.cols.includes(v.sort[0]) ? ["ts", "asc"] : [...v.sort];
-  state.filters = JSON.parse(JSON.stringify(v.filters));
+  state.filters = fromJson(toJson(v.filters));
   state.alertCat = v.cat;
   $("fQuery").value = v.query; $("fKw").value = v.kw; $("fKwSide").value = v.kwside; $("fFrom").value = v.from; $("fTo").value = v.to;
   $("fWeb").checked = v.web; $("fSide").value = v.side; $("aSev").value = v.sev;
@@ -1713,8 +1743,8 @@ const TL_KINDS = { flows: TL_FLOW, hosts: TL_FLOW, files: [["ok", "파일", 1], 
   alerts: [["1", "낮음", 2], ["2", "중간", 3], ["3", "높음", 4]] };
 const TL_UNIT = { flows: "연결 전체의 크기를 시작 시각에 셉니다", hosts: "연결 전체의 크기를 시작 시각에 셉니다" };
 const tl = { fold: false, unit: "n", data: null, tab: "", from: null, to: null };
-try { Object.assign(tl, JSON.parse(localStorage.getItem("pcapviewer.tl") || "{}")); } catch (e) { /* 처음 상태로 */ }
-const saveTl = () => { try { localStorage.setItem("pcapviewer.tl", JSON.stringify({ fold: tl.fold, unit: tl.unit })); } catch (e) { /* 기억하지 못해도 동작 */ } };
+try { Object.assign(tl, fromJson(localStorage.getItem("pcapviewer.tl") || "{}")); } catch (e) { /* 처음 상태로 */ }
+const saveTl = () => { try { localStorage.setItem("pcapviewer.tl", toJson({ fold: tl.fold, unit: tl.unit })); } catch (e) { /* 기억하지 못해도 동작 */ } };
 async function loadTimeline() {
   const token = state.token, tab = state.tab, box = $("tl");
   box.hidden = tab === "alerts" && !state.detected;
@@ -1994,7 +2024,7 @@ function prettyBody(view) {
   if (!view.truncated) {
     const t = view.text.trim();
     if (t.startsWith("{") || t.startsWith("[")) {
-      try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { /* JSON이 아니면 그대로 */ }
+      try { return toJson(fromJson(t), null, 2); } catch (e) { /* JSON이 아니면 그대로 */ }
     }
   }
   return view.text + (view.truncated ? "\n… (뒷부분 생략. 전체는 '본문 저장'으로 받으세요)" : "");
@@ -2029,7 +2059,7 @@ function jsonTree(root, side, onTable) {
       out("{", ...(inList ? [] : [el("span", { className: "jn", textContent: `키 ${num(keys.length)}개` })]), "\n");
       keys.forEach((k, i) => {
         const child = `${name}.${k}`;
-        const key = el("span", { className: "jk" + (state.cols.includes(child) ? " on" : ""), textContent: JSON.stringify(k), title: child });
+        const key = el("span", { className: "jk" + (state.cols.includes(child) ? " on" : ""), textContent: toJson(k), title: child });
         key.dataset.explode = ctx.explode;
         key.onclick = () => {
           if (!quiet()) return;
@@ -2043,7 +2073,7 @@ function jsonTree(root, side, onTable) {
       out(ind(d) + "}");
     } else {
       const d = dec.on && typeof v === "string" ? decodeText(v) : null, tip = name.includes(".") ? `누르면 검색 조건에 추가: ${name} == 이 값` : "";
-      const val = el("span", { className: "jv" + (d ? " dec" : ""), textContent: d ? d.text : JSON.stringify(v), title: d ? decTip(d, v) + (tip && "\n" + tip) : tip });
+      const val = el("span", { className: "jv" + (d ? " dec" : ""), textContent: d ? d.text : toJson(v), title: d ? decTip(d, v) + (tip && "\n" + tip) : tip });
       if (name.includes(".") && v !== null) val.onclick = () => { if (quiet()) addCond(name, v); };
       out(val);
     }
@@ -2141,7 +2171,7 @@ function sideBox(kind, title, startLine, headers, view, link, big) {
   if (!view.size) return box;
   let json;
   if (view.text != null && !view.truncated && view.text.length < 300000 && /^\s*[{\[]/.test(view.text)) {
-    try { json = JSON.parse(view.text); } catch (e) { /* JSON이 아니면 글자 그대로 */ }
+    try { json = fromJson(view.text); } catch (e) { /* JSON이 아니면 글자 그대로 */ }
   }
   const where = new URLSearchParams(link.split("?")[1]);
   const file = `flow${where.get("id")}_${where.get("n")}_${kind}`, name = `${title} 본문`;
@@ -2199,7 +2229,7 @@ async function loadStats(finding) {  // finding: 값이 너무 많아 다 싣지
   const p = new URLSearchParams({ tab: st.tab, col: id });
   if (id === "uri" && $("stPath").checked) p.set("path", "1");
   for (const [key, value] of Object.entries(filterOpts(st.tab))) {
-    if (Array.isArray(value)) { if (value.length) p.set(key, JSON.stringify(value)); } else if (value) p.set(key, value);
+    if (Array.isArray(value)) { if (value.length) p.set(key, toJson(value)); } else if (value) p.set(key, value);
   }
   if (finding === true && $("stFind").value.trim()) p.set("find", $("stFind").value.trim());
   if (st.explode && st.explode.id === id) p.set("explode", st.explode.by);
@@ -2211,7 +2241,7 @@ async function loadStats(finding) {  // finding: 값이 너무 많아 다 싣지
   const s = d.summary, parts = [["전체", num(s.total) + "건"], ["값", num(s.kinds) + "종류"]];
   if (s.total > s.filled) parts.push(["값 없음", num(s.total - s.filled) + "건"]);
   if (s.numbers && s.numbers === s.filled && !["cport", "sport", "status"].includes(id)) {  // 모두 숫자면 크기도 요약한다
-    const show = v => BYTE_COLS.has(id) ? fmtBytes(Math.round(v)) : (Math.round(v * 100) / 100).toLocaleString("ko-KR") + (id === "took" ? " ms" : "");
+    const show = v => typeof v === "bigint" ? v.toLocaleString("ko-KR") : BYTE_COLS.has(id) ? fmtBytes(Math.round(v)) : (Math.round(v * 100) / 100).toLocaleString("ko-KR") + (id === "took" ? " ms" : "");
     parts.push(["최소", show(s.low)], ["평균", show(s.mean)], ["최대", show(s.high)], ...(id === "took" ? [] : [["합계", show(s.sum)]]));
   }
   $("stSum").replaceChildren(...parts.map(([k, v]) => el("span", {}, k + " ", el("b", { textContent: v }))));
@@ -2241,7 +2271,7 @@ function statRows() {
     .sort((x, y) => {
       if (by !== "v") return (x[by] - y[by]) * dir;
       if (empty(x.v) || empty(y.v)) return empty(x.v) - empty(y.v);
-      return (typeof x.v === "number" && typeof y.v === "number" ? x.v - y.v : tblText(x.v).localeCompare(tblText(y.v), "ko", { numeric: true })) * dir;
+      return (isNum(x.v) && isNum(y.v) ? compareNum(x.v, y.v) : tblText(x.v).localeCompare(tblText(y.v), "ko", { numeric: true })) * dir;
     });
 }
 function drawStats() {
@@ -2334,7 +2364,7 @@ function tableOf(items) {
   for (const x of items) { const row = {}; flat(x, "", row, 0); rows.push(row); }
   return { cols, rows };
 }
-const tblText = v => v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+const tblText = v => v == null ? "" : typeof v === "object" ? toJson(v) : String(v);
 function openTable(root, pick, title, file) {
   tbl.lists = jsonLists(root);
   if (pick && !tbl.lists.some(l => l.items === pick.items)) tbl.lists.unshift(pick);
@@ -2361,7 +2391,7 @@ async function openTableFrom(link, title, file) {
     let text;
     try { text = new TextDecoder("utf-8", { fatal: true }).decode(data); } catch (e) { text = new TextDecoder("euc-kr").decode(data); }
     let json;
-    try { json = JSON.parse(text); } catch (e) { throw new Error("JSON으로 읽지 못했습니다(중간에 끊겼거나 JSON이 아닙니다)."); }
+    try { json = fromJson(text); } catch (e) { throw new Error("JSON으로 읽지 못했습니다(중간에 끊겼거나 JSON이 아닙니다)."); }
     $("toast").hidden = true;
     openTable(json, null, title, file);
   } catch (e) { toast(e.message); }
@@ -2377,18 +2407,18 @@ function drawTable() {
   const find = $("tFind").value.trim().toLowerCase();
   if (dec.on && !tbl.plain) tbl.plain = tbl.rows.map(r => {  // 푼 값으로 바꾼 행. 켤 때 한 번만 만든다
     const row = {};
-    for (const c of Object.keys(r)) { const v = r[c], d = v && typeof v !== "number" ? decodeText(tblText(v)) : null; row[c] = d ? d.text : v; }
+    for (const c of Object.keys(r)) { const v = r[c], d = v && !isNum(v) ? decodeText(tblText(v)) : null; row[c] = d ? d.text : v; }
     return row;
   });
   let rows = (dec.on ? tbl.plain : tbl.rows).map((r, i) => [i + 1, r]);
   if (find) rows = rows.filter(([, r]) => tbl.cols.some(c => tblText(r[c]).toLowerCase().includes(find)));
   if (tbl.sort) {
     const [col, dir] = tbl.sort;
-    const rank = v => v == null || v === "" ? 2 : typeof v === "number" ? 0 : 1;  // 숫자 → 글자 → 빈 값
+    const rank = v => v == null || v === "" ? 2 : isNum(v) ? 0 : 1;  // 숫자 → 글자 → 빈 값
     rows.sort(([, a], [, b]) => {
       const x = a[col], y = b[col], rx = rank(x), ry = rank(y);
       if (rx === 2 || ry === 2 || rx !== ry) return rx - ry;  // 빈 값은 어느 방향이든 뒤로
-      return (rx ? tblText(x).localeCompare(tblText(y), "ko", { numeric: true }) : x - y) * dir;
+      return (rx ? tblText(x).localeCompare(tblText(y), "ko", { numeric: true }) : compareNum(x, y)) * dir;
     });
   }
   tbl.shown = rows;
@@ -2401,7 +2431,7 @@ function drawTable() {
   $("tRows").replaceChildren(...rows.slice(0, TABLE_SHOW).map(([n, r]) => el("tr", {}, el("td", { className: "n", textContent: n }),
     ...tbl.cols.map(c => {
       const s = tblText(r[c]), raw = tbl.rows[n - 1][c], changed = dec.on && r[c] !== raw;
-      return el("td", { className: typeof r[c] === "number" ? "num" : changed ? "dec" : "", textContent: s, title: changed ? "원래 값: " + tblText(raw).slice(0, 2000) : s.length > 30 ? s.slice(0, 2000) : "" });
+      return el("td", { className: isNum(r[c]) ? "num" : changed ? "dec" : "", textContent: s, title: changed ? "원래 값: " + tblText(raw).slice(0, 2000) : s.length > 30 ? s.slice(0, 2000) : "" });
     }))));
   if (!rows.length) $("tRows").replaceChildren(el("tr", {}, el("td", { colSpan: tbl.cols.length + 1, className: "muted", textContent: "찾는 글자가 든 줄이 없습니다." })));
   $("tCount").textContent = `${num(tbl.rows.length)}건 · 열 ${num(tbl.cols.length)}개` + (find ? ` · 찾은 것 ${num(rows.length)}건` : "");
@@ -2593,7 +2623,7 @@ function streamBody(b) {
   const text = (dec.on && decodeBody(b.text, b.type) || b).text;
   if ($("sPretty").checked) {
     const t = text.trim();
-    if (t[0] === "{" || t[0] === "[") { try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { /* JSON이 아니면 그대로 */ } }
+    if (t[0] === "{" || t[0] === "[") { try { return toJson(fromJson(t), null, 2); } catch (e) { /* JSON이 아니면 그대로 */ } }
   }
   return text;
 }
@@ -2720,7 +2750,7 @@ function showNeeds(pending, needHead) {
   $("bannerBtn").onclick = readBodies;
   $("bannerText").textContent = `본문을 아직 읽지 않은 요청이 ${num(pending)}건 있습니다. 읽어야 본문 키의 값과 조건이 적용됩니다.`
     + (pending > AUTO_READ ? " 검색식으로 범위를 먼저 좁히면 빨리 끝납니다." : "");
-  const sig = JSON.stringify(filterOpts("http"));
+  const sig = toJson(filterOpts("http"));
   if (pending <= AUTO_READ && state.autoRead !== sig && !state.watching) {  // 적으면 묻지 않고 읽는다(같은 조건으로는 한 번만)
     state.autoRead = sig;
     readBodies();
@@ -2846,7 +2876,7 @@ async function loadKeys() {
   try {
     const p = new URLSearchParams();
     for (const [key, value] of Object.entries(filterOpts("http")))
-      if (key !== "cols" && key !== "explode" && value) p.set(key, Array.isArray(value) ? JSON.stringify(value) : value);
+      if (key !== "cols" && key !== "explode" && value) p.set(key, Array.isArray(value) ? toJson(value) : value);
     if (kd.explode) p.set("explode", kd.explode);
     const d = await apiList("/api/keys", p);
     kd.keys = d.keys;
@@ -3049,7 +3079,7 @@ const sendFile = (file, keep, progress) => new Promise((done, fail) => {
   x.upload.onprogress = e => { if (e.lengthComputable) progress(e.loaded / e.total * 100); };
   x.onload = () => {
     let d = {};
-    try { d = JSON.parse(x.responseText); } catch (e) { /* 아래에서 알린다 */ }
+    try { d = fromJson(x.responseText); } catch (e) { /* 아래에서 알린다 */ }
     x.status === 200 ? done(d) : fail(new Error(d.error || `서버 오류(${x.status})`));
   };
   x.onerror = () => fail(new Error("파일을 보내다가 끊겼습니다. 다시 끌어다 놓거나 'pcap 열기…'로 고르세요."));

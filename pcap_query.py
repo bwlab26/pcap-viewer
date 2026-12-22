@@ -204,6 +204,19 @@ def value_name(name):
     return f"{head.lower()}.{rest.lower() if VALUE_HEADS.get(head.lower()) == 'head' else rest}"
 
 
+def whole(doc, path):
+    """JSON에서 값을 꺼내는 SQL. SQLite는 64비트를 넘는 정수(20자리 식별번호 등)를 1.23e19 같은 실수로 읽으므로,
+    그런 값만 적힌 글자 그대로 돌려준다. 경로를 두 번 주면 [값,값] 꼴의 JSON 글자가 나오는 것을 쓴다(wide_text가 푼다)."""
+    raw = "e.value" if path == "e.fullkey" else f"json_extract({doc}, {path})"
+    return f"CASE WHEN typeof({raw}) = 'real' AND abs({raw}) >= 9.2e18 THEN wide({raw}, json_extract({doc}, {path}, {path})) ELSE {raw} END"
+
+
+def wide_text(value, pair):
+    """SQL의 wide(): '[값,값]'에서 정수의 글자를 꺼낸다. 1.5e30처럼 정수로 적히지 않은 수는 그대로."""
+    text = pair[1:1 + (len(pair) - 3) // 2] if pair else ""
+    return text if re.fullmatch(r"-?[0-9]+", text) else value
+
+
 def body_expr(name, explode=None):
     """요청마다 꺼내는 값의 이름을 SQL로 바꾼다.
     req.a.b / resp.a.b = JSON 본문의 키(b), reqheader.이름 / respheader.이름 = 헤더(hd), param.이름 = 주소의 ?이름=값.
@@ -223,12 +236,12 @@ def body_expr(name, explode=None):
     if explode and explode[0] == side:
         path = explode[1]
         if not path:
-            return f"json_extract(e.value, {json_path(key)})"
+            return f"({whole('e.value', json_path(key))})"
         if key == path:
-            return "e.value"
+            return f"({whole(f'b.{side}', 'e.fullkey')})"
         if key.startswith(path + "."):
-            return f"json_extract(e.value, {json_path(key[len(path) + 1:])})"
-    return f"json_extract(b.{side}, {json_path(key)})"
+            return f"({whole('e.value', json_path(key[len(path) + 1:]))})"
+    return f"({whole(f'b.{side}', json_path(key))})"
 
 
 def normalize(text):
@@ -506,11 +519,14 @@ class Compiler:
                 raise QueryError(f"정규식이 잘못됐습니다: {e}")
             cond = f"((CAST({expr} AS TEXT) REGEXP ?) IS TRUE)"
         else:
+            text = values[0]
             try:
-                values = [float(values[0])]
+                values = [float(text)]
             except ValueError:
-                raise QueryError(f"크기 비교에는 숫자가 와야 합니다: {values[0]}")
-            cond = f"((CAST({expr} AS REAL) {op} ?) IS TRUE)"
+                raise QueryError(f"크기 비교에는 숫자가 와야 합니다: {text}")
+            if re.fullmatch(r"-?[0-9]{1,19}", text) and abs(int(text)) < 1 << 63:  # 실수로 견주면 16자리부터 끝자리가 뭉개진다
+                values = [int(text)]
+            cond = f"((CAST({expr} AS NUMERIC) {op} ?) IS TRUE)"
         self.params += values
         if in_http:
             return cond
